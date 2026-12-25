@@ -267,9 +267,7 @@ public class MQRTree<T> {
 		int slot = -1;
 		Entry e = top;
 		while (e instanceof Node n) {
-			for (int i = lo; i < hi; i++) {
-				n.include(a, i);
-			}
+			n.include(a, lo, hi);
 			n.updates += hi - lo;
 			if (!isTolerable(n) && !recentre(n)) {
 				break;
@@ -300,9 +298,7 @@ public class MQRTree<T> {
 			// All of b shares a centroid, so it stays in one piece, however large.
 			Node n = new Node();
 			n.includeLeaf(b, capacity);
-			for (int i = lo; i < hi; i++) {
-				n.include(a, i);
-			}
+			n.include(a, lo, hi);
 			choosePivot(n);
 			n.children[quadrantOf(b, n.pivotX, n.pivotY)] = b;
 			distribute(n, a, lo, hi);
@@ -316,10 +312,9 @@ public class MQRTree<T> {
 
 	/** Adds objects lo to hi of a to the children of n, whose bounds already cover them. */
 	private void distribute(Node n, Bucket a, int lo, int hi) {
-		for (int q = 0, end = lo; q < 5; q++) {
-			int start = end;
-			end = a.partition(start, hi, q, n.pivotX, n.pivotY);
-			n.children[q] = add(n.children[q], a, start, end);
+		int[] ends = a.partition(lo, hi, n.pivotX, n.pivotY);
+		for (int q = 0, start = lo; q < 5; start = ends[q++]) {
+			n.children[q] = add(n.children[q], a, start, ends[q]);
 		}
 	}
 
@@ -429,17 +424,14 @@ public class MQRTree<T> {
 			return a.range(lo, hi);
 		}
 		Node n = new Node();
-		for (int i = lo; i < hi; i++) {
-			n.include(a, i);
-		}
+		n.include(a, lo, hi);
 		if (n.isConcentric()) {
 			return a.range(lo, hi);
 		}
 		choosePivot(n);
-		for (int q = 0, end = lo; q < 5; q++) {
-			int start = end;
-			end = a.partition(start, hi, q, n.pivotX, n.pivotY);
-			n.children[q] = build(a, start, end);
+		int[] ends = a.partition(lo, hi, n.pivotX, n.pivotY);
+		for (int q = 0, start = lo; q < 5; start = ends[q++]) {
+			n.children[q] = build(a, start, ends[q]);
 		}
 		return n;
 	}
@@ -757,6 +749,8 @@ public class MQRTree<T> {
 		private final int k;
 		/** The nearest objects so far, furthest first: keys are negated distances. */
 		private final Heap best;
+		/** The distance that others must beat: that of the furthest of k objects, or NaN if there are fewer. */
+		private double limit = Double.NaN;
 
 		Nearest(Coordinate p, int k) {
 			x = p.x;
@@ -766,18 +760,15 @@ public class MQRTree<T> {
 		}
 
 		void visit(Entry e) {
-			if (isTooFar(distanceSquared(e.minX, e.minY, e.maxX, e.maxY, x, y))) {
+			if (distanceSquared(e.minX, e.minY, e.maxX, e.maxY, x, y) >= limit) {
 				return;
 			}
 			if (e instanceof Bucket b) {
 				double[] c = b.coords;
 				for (int i = 0, j = 0; i < b.size; i++, j += 4) {
 					double d = distanceSquared(c[j], c[j + 1], c[j + 2], c[j + 3], x, y);
-					if (!isTooFar(d)) {
-						if (best.size == k) {
-							best.poll();
-						}
-						best.add(-d, b.items[i]);
+					if (!(d >= limit)) {
+						offer(d, b.items[i]);
 					}
 				}
 				return;
@@ -790,8 +781,15 @@ public class MQRTree<T> {
 			}
 		}
 
-		private boolean isTooFar(double distance) {
-			return best.size == k && !(distance < -best.keys[0]);
+		private void offer(double distance, Object item) {
+			if (best.size < k) {
+				best.add(-distance, item);
+			} else {
+				best.replaceLeast(-distance, item);
+			}
+			if (best.size == k) {
+				limit = -best.keys[0];
+			}
 		}
 
 		@SuppressWarnings("unchecked")
@@ -917,21 +915,26 @@ public class MQRTree<T> {
 			Object value = values[size];
 			values[size] = null;
 			if (size > 0) {
-				int i = 0;
-				for (int child; (child = 2 * i + 1) < size; i = child) {
-					if (child + 1 < size && keys[child + 1] < keys[child]) {
-						child++;
-					}
-					if (!(keys[child] < key)) {
-						break;
-					}
-					keys[i] = keys[child];
-					values[i] = values[child];
-				}
-				keys[i] = key;
-				values[i] = value;
+				replaceLeast(key, value);
 			}
 			return least;
+		}
+
+		/** Puts a value in place of that with the least key. */
+		void replaceLeast(double key, Object value) {
+			int i = 0;
+			for (int child; (child = 2 * i + 1) < size; i = child) {
+				if (child + 1 < size && keys[child + 1] < keys[child]) {
+					child++;
+				}
+				if (!(keys[child] < key)) {
+					break;
+				}
+				keys[i] = keys[child];
+				values[i] = values[child];
+			}
+			keys[i] = key;
+			values[i] = value;
 		}
 	}
 
@@ -1069,15 +1072,34 @@ public class MQRTree<T> {
 			}
 		}
 
-		/** Brings forward those of objects lo to hi that are in quadrant q, and returns the index after the last of them. */
-		int partition(int lo, int hi, int q, double pivotX, double pivotY) {
-			int end = lo;
+		/** Sorts objects lo to hi by quadrant, and returns the index after the last object of each. */
+		int[] partition(int lo, int hi, double pivotX, double pivotY) {
+			byte[] quadrants = new byte[hi - lo];
+			int[] ends = new int[5];
 			for (int i = lo; i < hi; i++) {
-				if (quadrant(cx(i), cy(i), pivotX, pivotY) == q) {
-					swap(i, end++);
+				int q = quadrant(cx(i), cy(i), pivotX, pivotY);
+				quadrants[i - lo] = (byte) q;
+				ends[q]++;
+			}
+			int[] next = new int[5]; // where to put the next object of each quadrant
+			for (int q = 0, end = lo; q < 5; q++) {
+				next[q] = end;
+				ends[q] = end += ends[q];
+			}
+			for (int q = 0; q < 5; q++) {
+				for (int i = next[q]; i < ends[q]; i++) {
+					// Each swap puts an object in its final place, until one arrives that belongs here.
+					for (int to; (to = quadrants[i - lo]) != q;) {
+						int j = next[to]++;
+						if (quadrants[j - lo] != to) {
+							swap(i, j);
+							quadrants[i - lo] = quadrants[j - lo];
+							quadrants[j - lo] = (byte) to;
+						}
+					}
 				}
 			}
-			return end;
+			return ends;
 		}
 
 		private void swap(int i, int j) {
@@ -1119,13 +1141,49 @@ public class MQRTree<T> {
 			cMaxY = Math.max(cMaxY, maxY);
 		}
 
-		/** Extends the bounds and size (but not the children) to cover object i of a bucket. */
-		void include(Bucket b, int i) {
-			int j = 4 * i;
-			extend(b.coords[j], b.coords[j + 1], b.coords[j + 2], b.coords[j + 3]);
-			double x = b.cx(i), y = b.cy(i);
-			extendCentroids(x, y, x, y);
-			size++;
+		/** Extends the bounds and size (but not the children) to cover objects lo to hi of a bucket. */
+		void include(Bucket b, int lo, int hi) {
+			// Local variables, as fields would be written back for each object.
+			double x1 = minX, y1 = minY, x2 = maxX, y2 = maxY;
+			double cx1 = cMinX, cy1 = cMinY, cx2 = cMaxX, cy2 = cMaxY;
+			double[] c = b.coords;
+			for (int j = 4 * lo; j < 4 * hi; j += 4) {
+				double left = c[j], bottom = c[j + 1], right = c[j + 2], top = c[j + 3];
+				if (left < x1) {
+					x1 = left;
+				}
+				if (bottom < y1) {
+					y1 = bottom;
+				}
+				if (right > x2) {
+					x2 = right;
+				}
+				if (top > y2) {
+					y2 = top;
+				}
+				double x = left + right, y = bottom + top;
+				if (x < cx1) {
+					cx1 = x;
+				}
+				if (y < cy1) {
+					cy1 = y;
+				}
+				if (x > cx2) {
+					cx2 = x;
+				}
+				if (y > cy2) {
+					cy2 = y;
+				}
+			}
+			minX = x1;
+			minY = y1;
+			maxX = x2;
+			maxY = y2;
+			cMinX = cx1;
+			cMinY = cy1;
+			cMaxX = cx2;
+			cMaxY = cy2;
+			size += hi - lo;
 		}
 
 		/** The same for all objects of a node. */
