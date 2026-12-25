@@ -49,8 +49,54 @@ The MQR-Tree builds on the ideas of the R-tree and 2DR-tree but introduces sever
 Here’s a quick example of how to use the MQR-Tree to index and query spatial data:
 
 ```java
-// TODO
+MQRTree<String> tree = new MQRTree<>();
+tree.insert("a", new Envelope(0, 10, 0, 10));
+tree.insert("b", new Envelope(20, 25, 5, 8));
+
+tree.search(new Envelope(5, 22, 5, 6));       // objects intersecting a region
+tree.knnSearch(new Coordinate(12, 4), 1);     // nearest objects, by envelope
+tree.remove("a", new Envelope(0, 10, 0, 10));
+
+// Load many objects at once, into a new or an existing tree:
+MQRTree<Geometry> geoms = MQRTree.build(geometries, Geometry::getEnvelopeInternal);
+geoms.insertAll(moreGeometries, Geometry::getEnvelopeInternal);
 ```
+
+If you have all the objects up front, use `build`. For a batch, `insertAll` is much quicker than repeated `insert` if the batch extends the area covered by the tree, and otherwise about as quick. There is no need to sort or shuffle the objects for either.
+
+### Tuning: `slack`
+
+`new MQRTree<>()` is right for most uses. The optional `slack` argument sets how far the tree may drift out of shape before it reorganises itself. It trades insertion speed against query speed, and never changes query results.
+
+Each node splits its objects about the centre of their bounding box, and that centre moves as the box grows. `slack` is how far off-centre the split may become, as a fraction of the box's size, before the node is reorganised.
+
+| `slack` | Use when |
+|---|---|
+| `0.1` (default) | Any insertion order. |
+| `0.2`–`0.3` | Objects arrive in spatial order (sorted by x, along a route...) and you insert more than you query. |
+| `0` | The tree's shape must not depend on insertion order, as in the paper. Avoid for large data arriving in spatial order. |
+
+If objects arrive in random order, `slack` makes little difference. If they arrive in spatial order, it matters a lot. Nodes visited for 10,000 points inserted along a diagonal:
+
+| `slack` | per insertion | per query |
+|---|---|---|
+| `0` | 15,873 | 25.2 |
+| `0.1` | 141 | 25.8 |
+| `0.3` | 51 | 28.3 |
+
+---
+
+## Rebalancing
+
+The papers only sketch how to keep the tree valid as objects arrive. `MQRTree` rests on the following.
+
+1. **The tree is a function of its contents.** The paper observes that each object has only one possible location, regardless of insertion order. So the tree for a set of objects can be *defined*: split them by the quadrant of each object's own centroid about the centre of their joint MBR, and recurse. Rebalancing means restoring that tree.
+2. **Objects are placed by their own centroid, never by that of their subtree.** For rectangles, a subtree's MBR may be centred in a different quadrant from everything inside it.
+3. **The odd boundary rule matters.** N belongs to NW, E to NE, S to SE and W to SW. This pinwheel guarantees that every split separates something. If N and E both belong to NE, two rectangles that form a cross can never be separated.
+4. **Each node is settled once per update.** Misplaced objects are detached together, and passed down in batches. Reinserting them one by one, as in the paper, can set off further reinsertions at every level.
+5. **Splits may be slightly off-centre.** If objects arrive in spatial order, the centre of every node keeps drifting, and the exact tree changes in O(n) places per insertion. [`slack`](#tuning-slack) avoids this; with a slack of 0 the tree is exactly that of the paper.
+
+Insertion is cheap on average, but a single insertion may still reorganise much of the tree. The tree is not height-balanced; in particular, thousands of nested rectangles sharing a corner make it deep enough to overflow the stack.
 
 ---
 

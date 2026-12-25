@@ -1,166 +1,116 @@
 package com.github.micycle1.mqrtree;
 
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
+import org.locationtech.jts.index.quadtree.Quadtree;
+import org.locationtech.jts.index.strtree.STRtree;
 
+/**
+ * Compares {@link MQRTree} with the JTS indexes. Run as a main class; takes
+ * about half a minute.
+ */
 public class MQRTreeBenchmark {
 
-	private MQRTree<String> tree;
-	private List<Datum> bruteForceList; // used for brute-force comparisons
+	private static final int N = 50_000, QUERIES = 10_000, ROUNDS = 5;
+	/** Stop repeating a measurement after this many nanoseconds. */
+	private static final long BUDGET = 2_000_000_000L;
+	private static long sink;
 
-	// A simple class to hold a point (or region) with its associated key.
-	private static class Datum {
-		String key;
-		Envelope env;
-		Coordinate center;
-
-		Datum(String key, Envelope env) {
-			this.key = key;
-			this.env = new Envelope(env);
-			double cx = (env.getMinX() + env.getMaxX()) / 2.0;
-			double cy = (env.getMinY() + env.getMaxY()) / 2.0;
-			this.center = new Coordinate(cx, cy);
+	public static void main(String[] args) {
+		Random r = new Random(1);
+		List<Envelope> points = new ArrayList<>(), rects = new ArrayList<>(), queries = new ArrayList<>();
+		for (int i = 0; i < N; i++) {
+			double x = r.nextDouble() * 1000, y = r.nextDouble() * 1000;
+			points.add(new Envelope(x, x, y, y));
+			rects.add(new Envelope(x, x + r.nextDouble() * 10, y, y + r.nextDouble() * 10));
 		}
-	}
-
-	@BeforeEach
-	public void setUp() {
-		tree = new MQRTree<>();
-		bruteForceList = new ArrayList<>();
-	}
-
-	@ParameterizedTest
-	@ValueSource(ints = { 10_000, 50_000, 250_000 })
-	public void benchmarkPointalEnvelopeInsertion(int num) {
-	    Random rnd = new Random();
-	    List<Envelope> envelopes = new ArrayList<>();
-
-	    for (int i = 0; i < num; i++) {
-	        double x = rnd.nextDouble() * 1000;
-	        double y = rnd.nextDouble() * 1000;
-	        envelopes.add(new Envelope(x, x, y, y));
-	    }
-
-	    long startTime = System.currentTimeMillis();
-
-	    for (Envelope envelope : envelopes) {
-	        tree.insert(null, envelope);
-	    }
-	    
-	    long endTime = System.currentTimeMillis();
-	    long duration = endTime - startTime;
-	    System.out.println("Insertion of " + num + " points took " + duration + " ms.");
-	}
-
-
-	@ParameterizedTest
-	@ValueSource(ints = { 1000})
-	public void benchmarkRectEnvelopeInsertion(int num) {
-		Random rnd = new Random();
-	    List<Envelope> envelopes = new ArrayList<>();
-
-	    for (int i = 0; i < num; i++) {
-	        double x = rnd.nextDouble() * 1000;
-	        double y = rnd.nextDouble() * 1000;
-	        envelopes.add(new Envelope(x, x, y, y));
-	    }
-
-	    long startTime = System.currentTimeMillis();
-
-	    for (Envelope envelope : envelopes) {
-	        tree.insert(null, envelope);
-	    }
-
-		long endTime = System.currentTimeMillis();
-		long duration = endTime - startTime;
-		System.out.println("Insertion of " + num + " rectangular envelopes took " + duration + " ms.");
-	}
-	
-	@ParameterizedTest
-	@ValueSource(ints = { 50_000})
-	public void benchmarkRectEnvelopeInsertionSorted(int num) {
-		Random rnd = new Random();
-	    List<Envelope> envelopes = new ArrayList<>();
-
-	    for (int i = 0; i < num; i++) {
-	        double x = rnd.nextDouble() * 1000;
-	        double y = rnd.nextDouble() * 1000;
-	        envelopes.add(new Envelope(x, x+rnd.nextDouble(100), y, y+rnd.nextDouble(100)));
-	    }
-
-	    long startTime = System.currentTimeMillis();
-	    
-	    var e = EnvelopeMortonComparator.computeGlobalEnvelope(envelopes);
-	    envelopes.sort(new EnvelopeMortonComparator(e.getMinX(), e.getMinY(), e.getMaxX(), e.getMaxY()));
-
-	    for (Envelope envelope : envelopes) {
-	        tree.insert(null, envelope);
-	    }
-
-		long endTime = System.currentTimeMillis();
-		long duration = endTime - startTime;
-		System.out.println("Insertion of " + num + " rectangular envelopes took " + duration + " ms.");
-	}
-
-	@ParameterizedTest
-	@ValueSource(ints = { 1, 10, 100, 1000 })
-	public void benchmarkKnnQuery(int k) {
-		Random rnd = new Random();
-		int numPoints = 100_000; // Number of points to insert
-		for (int i = 0; i < numPoints; i++) {
-			double x = rnd.nextDouble() * 1000;
-			double y = rnd.nextDouble() * 1000;
-			insertAndRecord(null, new Envelope(x, x, y, y));
+		for (int i = 0; i < QUERIES; i++) {
+			double x = r.nextDouble() * 1000, y = r.nextDouble() * 1000;
+			queries.add(new Envelope(x, x + 10, y, y + 10));
 		}
+		List<Envelope> sorted = new ArrayList<>(points);
+		sorted.sort(Comparator.comparingDouble(Envelope::getMinX));
 
-		int q = 10;
-		// int k = 100; // Number of nearest neighbors to find
-		long startTime = System.currentTimeMillis();
-		for (int i = 0; i < q; i++) {
-			Coordinate query = new Coordinate(rnd.nextDouble(1000), rnd.nextDouble(1000)); // Center of the space
-			List<String> knnResults = tree.knnSearch(query, k);
+		run("random points", points, queries);
+		run("points sorted by x", sorted, queries);
+		run("random rectangles", rects, queries);
+	}
+
+	private static void run(String title, List<Envelope> data, List<Envelope> queries) {
+		System.out.printf("%n%s (n = %d)%n%-26s %12s %12s %12s %12s%n", title, N, "", "build", "search", "10-nn", "remove");
+		System.out.printf("%-26s %12s %12s %12s %12s%n", "", "us/object", "us/query", "us/query", "us/object");
+
+		for (double slack : new double[] { 0, 0.1 }) {
+			measure("MQRTree(" + slack + ")", data, queries, d -> {
+				MQRTree<Envelope> t = new MQRTree<>(slack);
+				d.forEach(e -> t.insert(e, e));
+				return t;
+			}, MQRTree::search, (t, p) -> t.knnSearch(p, 10), t -> data.forEach(e -> t.remove(e, e)));
 		}
-		long endTime = System.currentTimeMillis();
-		long duration = endTime - startTime;
-
-		// Perform k-NN query
-
-		System.out.println(q + " k-NN query with k=" + k + " took " + duration + " ms.");
+		measure("MQRTree.build", data, queries, d -> MQRTree.<Envelope>build(d, e -> e), MQRTree::search, (t, p) -> t.knnSearch(p, 10),
+				null);
+		measure("JTS Quadtree", data, queries, d -> {
+			Quadtree t = new Quadtree();
+			d.forEach(e -> t.insert(e, e));
+			return t;
+		}, (t, q) -> { // returns candidates only
+			List<Envelope> found = new ArrayList<>();
+			t.query(q, o -> {
+				if (((Envelope) o).intersects(q)) {
+					found.add((Envelope) o);
+				}
+			});
+			return found;
+		}, null, t -> data.forEach(e -> t.remove(e, e)));
+		measure("JTS STRtree (static)", data, queries, d -> {
+			STRtree t = new STRtree();
+			d.forEach(e -> t.insert(e, e));
+			t.build();
+			return t;
+		}, (t, q) -> t.query(q), null, null);
 	}
 
-	@Test
-	public void benchmarkPointalRegionQuery() {
-		Random rnd = new Random();
-		int numPoints = 100_000; // Number of points to insert
-		for (int i = 0; i < numPoints; i++) {
-			double x = rnd.nextDouble() * 1000;
-			double y = rnd.nextDouble() * 1000;
-			insertAndRecord(null, new Envelope(x, x, y, y));
+	private interface Query<I, Q> {
+		List<?> run(I index, Q query);
+	}
+
+	/** Prints the fastest of several rounds. */
+	private static <I> void measure(String name, List<Envelope> data, List<Envelope> queries, Function<List<Envelope>, I> build, Query<I, Envelope> search,
+			Query<I, Coordinate> knn, Consumer<I> removeAll) {
+		double[] best = { 1e9, 1e9, 1e9, 1e9 };
+		long found = 0;
+		long start = System.nanoTime();
+		for (int round = 0; round < ROUNDS && System.nanoTime() - start < BUDGET; round++) {
+			long t0 = System.nanoTime();
+			I index = build.apply(data);
+			long t1 = System.nanoTime();
+			found = 0;
+			for (Envelope q : queries) {
+				found += search.run(index, q).size();
+			}
+			long t2 = System.nanoTime();
+			best[0] = Math.min(best[0], (t1 - t0) / 1e3 / data.size());
+			best[1] = Math.min(best[1], (t2 - t1) / 1e3 / queries.size());
+			if (knn != null) {
+				for (Envelope q : queries) {
+					sink += knn.run(index, q.centre()).size();
+				}
+				best[2] = Math.min(best[2], (System.nanoTime() - t2) / 1e3 / queries.size());
+			}
+			if (removeAll != null) {
+				long t3 = System.nanoTime();
+				removeAll.accept(index);
+				best[3] = Math.min(best[3], (System.nanoTime() - t3) / 1e3 / data.size());
+			}
 		}
-
-		// Define a region to search
-		Envelope searchEnv = new Envelope(400, 600, 400, 600); // A 200x200 region in the center
-		long startTime = System.currentTimeMillis();
-		List<String> regionResults = tree.search(searchEnv);
-		long endTime = System.currentTimeMillis();
-		long duration = endTime - startTime;
-
-		System.out.println("Region query took " + duration + " ms. Found " + regionResults.size() + " results.");
+		System.out.printf("%-26s %12.2f %12.2f %12s %12s   (%d found)%n", name, best[0], best[1], knn == null ? "-" : String.format("%.2f", best[2]),
+				removeAll == null ? "-" : String.format("%.2f", best[3]), found);
 	}
-
-	// Helper method to insert into tree and record in bruteForceList
-	private void insertAndRecord(String key, Envelope env) {
-		tree.insert(key, env);
-		bruteForceList.add(new Datum(key, env));
-	}
-
 }

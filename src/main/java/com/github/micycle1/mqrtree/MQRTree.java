@@ -1,556 +1,683 @@
 package com.github.micycle1.mqrtree;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
+import java.util.PriorityQueue;
+import java.util.function.Function;
+
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
 
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Deque;
-import java.util.EnumMap;
-import java.util.List;
-import java.util.Map;
-
 /**
- * MQR-Tree spatial index.
+ * An mqr-tree supporting online insertion and removal, for points and
+ * rectangles.
  *
- * @param <T> the type of object stored in the tree.
- * @author Michael Carleton
+ * <h2>The exact tree is a function of its contents</h2>
+ * <p>
+ * Moreau &amp; Osborn note (section 4) that every object "has only one possible
+ * location in the tree", whatever the insertion order. Taken as a definition,
+ * for a set of objects S:
+ *
+ * <pre>
+ * tree(S) = the object itself,                          if |S| = 1
+ *         = a CENTER node listing S,                    if all of S share a centroid
+ *         = a node with children tree(S_NW) ... tree(S_EQ), otherwise
+ * </pre>
+ *
+ * where S_q holds the objects whose <em>own</em> centroid lies in quadrant q of
+ * the centre of S's MBR. "Rebalancing" then has an exact meaning: after an
+ * update, restore tree(S). A subtree is never placed by the centre of its MBR;
+ * for rectangles that centre can lie in a different quadrant from every object
+ * in the subtree.
+ *
+ * <h2>Slack</h2>
+ * <p>
+ * For objects arriving in random order, an update moves few centres, and by
+ * little. But if the MBR grows steadily (say, points sorted by x and y) then the
+ * centre at every level keeps drifting, and tree(S) itself differs in a number
+ * of places proportional to |S| after each insertion, so no algorithm can
+ * maintain it cheaply. Therefore each node remembers the pivot that it was split
+ * about, and is only split anew once the centre of its MBR strays from the pivot
+ * by more than a given fraction (the slack) of the MBR's width or height. A
+ * node must then grow or shrink in proportion to its size between splits. Slack
+ * affects only the shape of the tree, not query results. With a slack of 0 the
+ * tree is always exactly tree(S).
+ *
+ * <h2>Termination</h2>
+ * <p>
+ * Quadrants own their boundaries in a pinwheel (N to NW, E to NE, S to SE, W to
+ * SW). The object reaching furthest west has its centroid on or west of the
+ * centre line, and likewise for the other three sides; as each pinwheel quadrant
+ * strictly excludes one side in each axis, no quadrant can hold all of S. Every
+ * child is therefore strictly smaller than its parent. (Giving both N and E to
+ * NE breaks this: two rectangles forming a cross would never separate.) The
+ * argument needs only that addition is monotonic, so it survives floating-point
+ * rounding.
+ *
+ * <h2>Limitations</h2>
+ * <p>
+ * The tree is not height-balanced. Depth is logarithmic for typical data, but
+ * is linear for input such as many nested rectangles sharing a corner; as
+ * operations are recursive, several thousand of these can overflow the stack.
+ * Not thread-safe.
+ *
+ * @param <T> the type of object stored in the tree
  */
 public class MQRTree<T> {
 
-	Node<T> root;
-	private boolean counted = true;
+	static final int NW = 0, NE = 1, SW = 2, SE = 3, EQ = 4;
 
+	/** An empty tree is null; a tree of one object is a bare Leaf. */
+	Entry<T> root;
+
+	static final double DEFAULT_SLACK = 0.1;
+
+	private final double slack;
+
+	/** Creates an empty tree with the default slack (0.1), which suits most uses. */
 	public MQRTree() {
-		this.root = new Node<>(null);
+		this(DEFAULT_SLACK);
 	}
 
 	/**
-	 * Public insertion method.
-	 * 
-	 * @param obj the object to insert.
-	 * @param env the envelope (MBR) of the object.
+	 * Creates an empty tree with a given slack: how far the tree may drift out of
+	 * shape before it reorganises itself. This trades update speed against query
+	 * speed, and never affects query results.
+	 *
+	 * <p>
+	 * A node splits its objects about the centre of their bounding box, which
+	 * moves as the box grows. Slack is how far off-centre the split may become, as a
+	 * fraction of the box's size, before the node is reorganised. It matters most
+	 * when objects arrive in spatial order (say, sorted by x, or along a route), as
+	 * then the box grows with nearly every insertion.
+	 *
+	 * <ul>
+	 * <li><b>0.1</b> (default): suits any insertion order.
+	 * <li><b>0.2 to 0.3</b>: if objects arrive in spatial order and you insert more
+	 * than you query. Insertion is cheaper; queries are slightly slower.
+	 * <li><b>0</b>: if the tree's shape must not depend on insertion order, as in
+	 * the paper. Avoid for large data arriving in spatial order: each insertion may
+	 * then reorganise much of the tree.
+	 * </ul>
+	 *
+	 * @param slack from 0 to less than 0.5
+	 */
+	public MQRTree(double slack) {
+		if (!(slack >= 0 && slack < 0.5)) {
+			throw new IllegalArgumentException("Slack must be in [0, 0.5): " + slack);
+		}
+		this.slack = slack;
+	}
+
+	/**
+	 * Builds a tree top-down, which is quicker than inserting the items one at a
+	 * time. Later updates use the default slack.
+	 */
+	public static <T> MQRTree<T> build(Collection<? extends T> items, Function<? super T, Envelope> envelope) {
+		MQRTree<T> tree = new MQRTree<>();
+		tree.insertAll(items, envelope);
+		return tree;
+	}
+
+	public int size() {
+		return root == null ? 0 : root.size();
+	}
+
+	public boolean isEmpty() {
+		return root == null;
+	}
+
+	/**
+	 * Inserts an object.
+	 *
+	 * @throws IllegalArgumentException if the envelope is null (empty) or not finite
 	 */
 	public void insert(T obj, Envelope env) {
-		Entry<T> entry = new Entry<>(env, obj);
-		// Always start insertion from the root.
-		root = insert(root, entry);
-		counted = false;
-	}
-
-	/**
-	 * Insert an entry into a node (or subtree) per the insertion strategy. This
-	 * method implements: 1) preparing the new entry, 2) expanding the node MBR, 3)
-	 * finding shifted objects, and 4) re‐inserting queued entries.
-	 *
-	 * @param node  the node in which to insert.
-	 * @param entry the entry (object or subtree reference) to insert.
-	 * @return the node (possibly new, if the tree was empty) after insertion.
-	 */
-	private Node<T> insert(Node<T> node, Entry<T> entry) {
-		// If node is null or has no children, initialize the node.
-		if (node == null || node.isEmpty()) {
-			if (node == null) {
-				node = new Node<>(null);
-			}
-			node.mbr = new Envelope(entry.mbr);
-			// Insert the entry in the center and mark the node as CENTER.
-			node.children.put(Quadrant.CENTER, entry);
-			node.type = NodeType.CENTER; // Mark as CENTER so that later insertions trigger a reassign.
-			return node;
+		Leaf<T> leaf = new Leaf<>(obj, env);
+		// Descend for as long as pivots can stay put, which is nearly always.
+		Node<T> parent = null;
+		int slot = -1;
+		Entry<T> e = root;
+		while (e instanceof Node<T> n && n.bucket == null && isTolerable(n.pivotX, n.pivotY, Math.min(n.minX, leaf.minX), Math.min(n.minY, leaf.minY),
+				Math.max(n.maxX, leaf.maxX), Math.max(n.maxY, leaf.maxY))) {
+			n.include(leaf);
+			parent = n;
+			slot = quadrant(leaf.cx, leaf.cy, n.pivotX, n.pivotY);
+			e = n.children[slot];
 		}
-
-		// Save the original MBR (before merging the new entry).
-		Envelope origMBR = new Envelope(node.mbr);
-
-		// Merge the new entry’s MBR into the node’s MBR.
-		node.mbr.expandToInclude(entry.mbr);
-
-		// Create an insertion queue and determine where the new entry should go.
-		Deque<InsertionItem<T>> queue = new ArrayDeque<>();
-		Quadrant targetQuad = findInsertQuad(entry.mbr, node.mbr);
-		queue.add(new InsertionItem<>(targetQuad, entry));
-
-		// Identify and remove any objects (or subtrees) whose location is now invalid.
-		findShiftedObjs(queue, node, origMBR);
-
-		// Reinsert all queued items into this node.
-		insertQueue(node, queue);
-
-		return node;
-	}
-
-	/**
-	 * Given an object envelope and the node’s current MBR, determine in what
-	 * quadrant the object should be inserted. We compare the centroid of the object
-	 * with the centroid of the node’s MBR.
-	 *
-	 * @param objEnv  the envelope for the object.
-	 * @param nodeMBR the current MBR of the node.
-	 * @return the quadrant
-	 */
-	private Quadrant findInsertQuad(Envelope objEnv, Envelope nodeMBR) {
-		double objCx = (objEnv.getMinX() + objEnv.getMaxX()) / 2.0;
-		double objCy = (objEnv.getMinY() + objEnv.getMaxY()) / 2.0;
-		double nodeCx = (nodeMBR.getMinX() + nodeMBR.getMaxX()) / 2.0;
-		double nodeCy = (nodeMBR.getMinY() + nodeMBR.getMaxY()) / 2.0;
-
-		// If centroids of the object and node exactly coincide, assign to CENTER (EQ).
-		if (Double.compare(objCx, nodeCx) == 0 && Double.compare(objCy, nodeCy) == 0) {
-			return Quadrant.CENTER;
-		}
-
-		// Determine relative quadrant.
-		if (objCx < nodeCx) {
-			if (objCy < nodeCy) {
-				return Quadrant.SW;
-			} else { // on or above nodeCy goes to NW
-				return Quadrant.NW;
-			}
-		} else { // objCx > nodeCx
-			if (objCy >= nodeCy) {
-				return Quadrant.NE;
-			} else {
-				return Quadrant.SE;
-			}
+		e = e == null ? leaf : settle(listOf(e, leaf));
+		if (parent == null) {
+			root = e;
+		} else {
+			parent.children[slot] = e;
 		}
 	}
 
 	/**
-	 * Identify the MBRs (objects or subtrees) within a node that have now shifted
-	 * (i.e. their location is no longer valid because the node’s MBR centroid
-	 * changed after expansion or contraction).
+	 * Inserts many objects at once, reorganising the tree in a single pass. This is
+	 * much quicker than inserting them one at a time if they extend the area covered
+	 * by the tree, and otherwise about as quick. Their order does not matter.
 	 *
-	 * This method implements the pseudocode from Figs. 6 & 7.
-	 *
-	 * @param queue   the insertion queue to add shifted objects.
-	 * @param node    the node to be examined.
-	 * @param origMBR the MBR of the node before the new entry was merged.
+	 * @throws IllegalArgumentException if any envelope is null (empty) or not
+	 *                                  finite, in which case nothing is inserted
 	 */
-	private void findShiftedObjs(Deque<InsertionItem<T>> queue, Node<T> node, Envelope origMBR) {
-	    double origCx = (origMBR.getMinX() + origMBR.getMaxX()) / 2.0;
-	    double origCy = (origMBR.getMinY() + origMBR.getMaxY()) / 2.0;
-	    double newCx = (node.mbr.getMinX() + node.mbr.getMaxX()) / 2.0;
-	    double newCy = (node.mbr.getMinY() + node.mbr.getMaxY()) / 2.0;
-
-	    // If the centroid of the node did not change,
-	    // then no object has shifted.
-	    if (Double.compare(origCx, newCx) == 0 && Double.compare(origCy, newCy) == 0) {
-	        return;
-	    }
-
-	    // Special handling if the node is already a CENTER node.
-	    if (node.type == NodeType.CENTER) {
-	        for (Map.Entry<Quadrant, Entry<T>> e : node.children.entrySet()) {
-	            Quadrant newQuad = findInsertQuad(e.getValue().mbr, node.mbr);
-	            queue.add(new InsertionItem<>(newQuad, e.getValue()));
-	        }
-	        node.children.clear();
-	        node.type = NodeType.NORMAL;
-	        return;
-	    }
-
-	    // For the general case, inspect all children.
-	    // If any child’s proper quadrant changes, enqueue it for re‐insertion.
-	    boolean foundCenterShift = false;
-	    // Create a copy because we’ll remove keys during iteration.
-	    for (Map.Entry<Quadrant, Entry<T>> e : new EnumMap<>(node.children).entrySet()) {
-	        Quadrant correctQuad = findInsertQuad(e.getValue().mbr, node.mbr);
-	        if (correctQuad != e.getKey()) {
-	            queue.add(new InsertionItem<>(correctQuad, e.getValue()));
-	            node.children.remove(e.getKey());
-	            if (correctQuad == Quadrant.CENTER) {
-	                foundCenterShift = true;
-	            }
-	        }
-	    }
-	    // IMPORTANT: if any child must now be inserted in CENTER,
-	    // mark this node as a CENTER node so that insertQueue
-	    // will handle it appropriately.
-	    if (foundCenterShift) {
-	        node.type = NodeType.CENTER;
-	    }
-	}
-
-
-	/**
-	 * Process the insertion queue by inserting each queued item into the proper
-	 * quadrant of the node.
-	 *
-	 * This method implements the pseudocode in Fig. 9.
-	 *
-	 * @param node  the node into which we are inserting.
-	 * @param queue the queue of items to insert.
-	 */
-	private void insertQueue(Node<T> node, Deque<InsertionItem<T>> queue) {
-	    while (!queue.isEmpty()) {
-	        InsertionItem<T> item = queue.poll();
-	        Quadrant quad = item.quad;
-	        Entry<T> entry = item.entry;
-	        
-	        // If we’re trying to insert into CENTER and the node isn’t marked as CENTER yet,
-	        // then promote it now.
-	        if (quad == Quadrant.CENTER && node.type != NodeType.CENTER) {
-	            node.type = NodeType.CENTER;
-	        }
-	        
-	        // If the node is CENTER, then for simplicity we simply update the CENTER slot.
-	        // (A full implementation might use a linked list of center nodes.)
-	        if (node.type == NodeType.CENTER && quad == Quadrant.CENTER) {
-	            node.children.put(Quadrant.CENTER, entry);
-	            continue;
-	        }
-	        
-	        // For a NORMAL node, handle insertion normally.
-	        if (node.children.containsKey(quad)) {
-	            Entry<T> existing = node.children.get(quad);
-	            if (existing.isNode()) {
-	                // Recurse if a subtree already exists.
-	                Node<T> child = existing.child;
-	                child = insert(child, entry);
-	                existing.child = child;
-	            } else {
-	                // There is a collision: create a new child node.
-	                Node<T> newChild = new Node<>(node);
-	                newChild.mbr = new Envelope(entry.mbr);
-	                newChild.mbr.expandToInclude(existing.mbr);
-	                // Determine proper quadrants for both entries.
-	                Quadrant newEntryQuad = findInsertQuad(entry.mbr, newChild.mbr);
-	                Quadrant existingQuad = findInsertQuad(existing.mbr, newChild.mbr);
-	                newChild.children.put(newEntryQuad, entry);
-	                newChild.children.put(existingQuad, existing);
-	                // Replace the original entry with the new child node.
-	                Entry<T> newEntry = new Entry<>(newChild.mbr, newChild);
-	                newChild.parent = node;
-	                newEntry.child = newChild;
-	                node.children.put(quad, newEntry);
-	            }
-	        } else {
-	            // If there’s no collision, simply insert.
-	            node.children.put(quad, entry);
-	        }
-	    }
-	}
-
-	/* ===================== Supporting Classes ==================== */
-
-	/**
-	 * Quadrants – note that CENTER corresponds to EQ.
-	 */
-	public enum Quadrant {
-		CENTER, NE, NW, SW, SE
+	public void insertAll(Collection<? extends T> items, Function<? super T, Envelope> envelope) {
+		List<Entry<T>> pieces = new ArrayList<>(items.size() + 1);
+		for (T item : items) {
+			pieces.add(new Leaf<>(item, envelope.apply(item)));
+		}
+		if (pieces.isEmpty()) {
+			return;
+		}
+		if (root != null) {
+			pieces.add(root);
+		}
+		root = settle(pieces);
 	}
 
 	/**
-	 * Node type: NORMAL or CENTER.
-	 */
-	public enum NodeType {
-		NORMAL,
-		/**
-		 * A CENTER node only references objects whose centroids are the same as the
-		 * centroid of the node MBR. In addition, a CENTER node is utilized only when
-		 * more than one object exists with overlapping centroids.
-		 */
-		CENTER
-	}
-
-	/**
-	 * A tree node. Each node has an MBR, a type (NORMAL or CENTER), and at most
-	 * five children (one per quadrant). A child entry may be either a leaf
-	 * (referencing an object) or a subtree.
+	 * Removes one occurrence of an object.
 	 *
-	 * @param <T> the type of object stored.
+	 * @param env the envelope the object was inserted with
+	 * @return true if the object was found and removed
 	 */
-	public static class Node<T> {
-		/**
-		 * The minimum two-dimensional extent that encompasses all MBRs of both the node
-		 * and all of the nodes in its subtrees.
-		 */
-		Envelope mbr;
-		NodeType type;
-		EnumMap<Quadrant, Entry<T>> children;
-		Node<T> parent;
-		int childCount; // number of leaf entries in the subtree
-
-		public Node(Node<T> parent) {
-			this.parent = parent;
-			this.type = NodeType.NORMAL;
-			this.children = new EnumMap<>(Quadrant.class);
-			this.mbr = new Envelope();
-			this.childCount = 0;
+	public boolean remove(T obj, Envelope env) {
+		int before = size();
+		root = take(root, new Leaf<>(obj, env));
+		if (root != null) {
+			root = settle(listOf(root));
 		}
-
-		public boolean isEmpty() {
-			return children.isEmpty();
-		}
+		return size() < before;
 	}
 
-	/**
-	 * An entry in the tree – either a leaf that holds an object (and its envelope)
-	 * or an internal node reference.
-	 *
-	 * @param <T> the type of the object.
-	 */
-	public static class Entry<T> {
-		final Envelope mbr; // user-given static mbr that geometrically bounds T
-		T obj; // non-null for a leaf entry.
-		Node<T> child; // non-null if this entry refers to a subtree.
-
-		// Constructor for a leaf entry.
-		public Entry(Envelope mbr, T obj) {
-			this.mbr = new Envelope(mbr);
-			this.obj = obj;
-			this.child = null;
-		}
-
-		// Constructor for an internal node entry.
-		public Entry(Envelope mbr, Node<T> child) {
-			this.mbr = new Envelope(mbr);
-			this.child = child;
-			this.obj = null;
-		}
-
-		public boolean isNode() {
-			return child != null;
-		}
-
-		@Override
-		public String toString() {
-			if (isNode()) {
-				return "NodeEntry(children="+child.children.size()+"): " + mbr.toString();
-			} else {
-				return "LeafEntry: " + mbr.toString() + " -> " + obj;
-			}
-		}
-	}
-
-	/**
-	 * An item used in the insertion queue.
-	 *
-	 * @param <T> the type of the stored object.
-	 */
-	public static class InsertionItem<T> {
-		Quadrant quad;
-		Entry<T> entry;
-
-		public InsertionItem(Quadrant quad, Entry<T> entry) {
-			this.quad = quad;
-			this.entry = entry;
-		}
-	}
-
-	// --- New inner class to represent a candidate for k-NN ---
-	private static class SearchCandidate<T> implements Comparable<SearchCandidate<T>> {
-		T obj;
-		double distance;
-		Envelope mbr; // provided for debugging if needed
-
-		public SearchCandidate(T obj, double distance, Envelope mbr) {
-			this.obj = obj;
-			this.distance = distance;
-//			this.mbr = new Envelope(mbr);
-		}
-
-		@Override
-		public int compareTo(SearchCandidate<T> other) {
-			return Double.compare(this.distance, other.distance);
-		}
-	}
-
+	/** Returns the objects whose envelopes intersect the query envelope. */
 	public List<T> search(Envelope query) {
 		List<T> results = new ArrayList<>();
-		search(root, query, results);
+		if (root != null && !query.isNull()) {
+			search(root, query, results);
+		}
 		return results;
 	}
 
 	/**
-	 * Distance from center of MBR.
-	 * 
-	 * @param query
-	 * @param k
-	 * @return
+	 * Returns the k objects whose envelopes are nearest to the query point, nearest
+	 * first (or every object, if there are fewer than k). Ties are broken
+	 * arbitrarily.
 	 */
 	public List<T> knnSearch(Coordinate query, int k) {
-		// Refresh the counts in the tree (assumes the tree is static or built already)
-		if (!counted) {
-			updateCounts();
-			counted = true;
+		List<T> results = new ArrayList<>();
+		if (root == null || k <= 0) {
+			return results;
 		}
-
-		// Step 1: Locate the candidate node X.
-		// (We require that X.mbr.contains(query) and that its subtree has more than k
-		// points.)
-		Node<T> X = root;
-		while (true) {
-			// Only descend if X’s region contains the query and it has more than k points.
-			if (X.mbr.contains(query) && X.childCount > k) {
-				Envelope queryEnv = new Envelope(query.x, query.x, query.y, query.y);
-				Quadrant quad = findInsertQuad(queryEnv, X.mbr);
-				if (X.children.containsKey(quad) && X.children.get(quad).isNode()) {
-					X = X.children.get(quad).child;
-					continue;
+		PriorityQueue<Candidate<T>> queue = new PriorityQueue<>();
+		queue.add(new Candidate<>(root, query));
+		while (!queue.isEmpty()) {
+			Entry<T> e = queue.poll().entry;
+			if (e instanceof Leaf<T> leaf) {
+				// Everything still queued is at least this far away.
+				results.add(leaf.obj);
+				if (results.size() == k) {
+					break;
 				}
-			}
-			break;
-		}
-
-		// Step 2: Traverse node X’s subtree and collect candidates.
-		List<SearchCandidate<T>> candidateList = new ArrayList<>();
-		collectCandidates(X, query, candidateList);
-
-		// Sort candidate list (ascending by distance).
-		Collections.sort(candidateList);
-
-		// If we didn’t collect at least k candidates in this node, fall back and
-		// collect from the whole tree.
-		if (candidateList.size() < k) {
-			candidateList.clear();
-			collectCandidates(root, query, candidateList);
-			Collections.sort(candidateList);
-		}
-
-		// Step 3: Validate the candidate set.
-		// (Given that X.mbr contains the query, compute directional distances.)
-		double kthDistance = (k > 0 && candidateList.size() >= k) ? candidateList.get(k - 1).distance : Double.POSITIVE_INFINITY;
-		Envelope SR = X.mbr;
-		double dToWest = query.x - SR.getMinX();
-		double dToEast = SR.getMaxX() - query.x;
-		double dToSouth = query.y - SR.getMinY();
-		double dToNorth = SR.getMaxY() - query.y;
-		boolean valid = (kthDistance <= dToWest) && (kthDistance <= dToEast) && (kthDistance <= dToSouth) && (kthDistance <= dToNorth);
-		// If not valid, fall back to collecting over the full tree.
-		if (!valid) {
-			candidateList.clear();
-			collectCandidates(root, query, candidateList);
-			Collections.sort(candidateList);
-		}
-
-		// Step 4: Return only the top k objects from the final candidate list.
-		List<T> result = new ArrayList<>();
-		for (int i = 0; i < Math.min(k, candidateList.size()); i++) {
-			result.add(candidateList.get(i).obj);
-		}
-		return result;
-	}
-
-	// --- New helper method: collectCandidates ---
-	// Traverse the subtree rooted at 'node' and add all leaf entries to
-	// candidateList.
-	// Distance is computed from query point to the center of the leaf's envelope.
-	/**
-	 * Because we removed the node‐level pruning and now always descend into the
-	 * entire subtree, the worst‐case performance of our region search becomes O(N)
-	 * (N = total number of leaf entries in the tree). In practice, if your tree is
-	 * well balanced and the envelopes (or objects) are not all overlapping, many
-	 * subtrees will still be pruned by the envelope tests on the leaf level. Still,
-	 * you lose some of the potential efficiency that tightened node MBRs might have
-	 * provided. One way to alleviate this is to improve how you calculate and
-	 * update the node MBR so that it always really is the full union of its
-	 * children. But as a quick fix, the revised search guarantees correctness at
-	 * some expense in speed.
-	 * 
-	 * @param node
-	 * @param query
-	 * @param candidateList
-	 */
-	private void collectCandidates(Node<T> node, Coordinate query, List<SearchCandidate<T>> candidateList) {
-		if (node == null)
-			return;
-		// If the node's MBR does not intersect a circle defined by the query point
-		// with radius equal to the current kth candidate (if available) we might prune.
-		// (A more advanced pruning is possible.)
-		for (Entry<T> entry : node.children.values()) {
-			if (entry.isNode()) {
-				collectCandidates(entry.child, query, candidateList);
 			} else {
-				// Compute candidate point as the envelope's center.
-				double cx = (entry.mbr.getMinX() + entry.mbr.getMaxX()) / 2.0;
-				double cy = (entry.mbr.getMinY() + entry.mbr.getMaxY()) / 2.0;
-				double dist = query.distance(new Coordinate(cx, cy));
-				candidateList.add(new SearchCandidate<>(entry.obj, dist, entry.mbr));
-			}
-		}
-	}
-
-	/**
-	 * Helper recursive method for region search.
-	 * 
-	 * NOTE this approach should work given "A node MBR is defined for every node in
-	 * the tree. For a given node, it is the minimum two-dimensional extent that
-	 * encompasses all MBRs in the node and all of the nodes in its subtrees." --
-	 * indicates there's a problem elsewhere with how the tree is constructed.
-	 *
-	 * @param node    the current node in the tree (or subtree)
-	 * @param query   the search region (Envelope)
-	 * @param results a list to store found objects
-	 */
-	private void searchFast(Node<T> node, Envelope query, List<T> results) {
-		if (node == null)
-			return;
-
-		// If the node's overall MBR does not intersect the query region, no need to
-		// proceed.
-		if (!node.mbr.intersects(query)) {
-			return;
-		}
-
-		// Evaluate each child's MBR against the query region.
-		for (Entry<T> entry : node.children.values()) {
-			if (entry.mbr.intersects(query)) {
-				if (entry.isNode()) {
-					// If the entry is a subtree, search it recursively.
-					searchFast(entry.child, query, results);
+				Node<T> n = (Node<T>) e;
+				if (n.bucket != null) {
+					for (Leaf<T> leaf : n.bucket) {
+						queue.add(new Candidate<>(leaf, query));
+					}
 				} else {
-					// If it is a leaf entry, add the object.
-					results.add(entry.obj);
+					for (Entry<T> child : n.children) {
+						if (child != null) {
+							queue.add(new Candidate<>(child, query));
+						}
+					}
+				}
+			}
+		}
+		return results;
+	}
+
+	private static <T> void search(Entry<T> e, Envelope query, List<T> results) {
+		if (!e.intersects(query)) {
+			return;
+		}
+		if (e instanceof Leaf<T> leaf) {
+			results.add(leaf.obj);
+			return;
+		}
+		Node<T> n = (Node<T>) e;
+		if (n.bucket != null) {
+			for (Leaf<T> leaf : n.bucket) {
+				search(leaf, query, results);
+			}
+		} else {
+			for (Entry<T> child : n.children) {
+				if (child != null) {
+					search(child, query, results);
 				}
 			}
 		}
 	}
 
-	// --- Modified method: search ---
-	// Always recurse into nodes regardless of parent's MBR intersection.
-	private void search(Node<T> node, Envelope query, List<T> results) {
-		if (node == null)
-			return;
+	/* ========================= Maintaining tree(S) ========================= */
 
-		// Instead of pruning based on node.mbr or entry.mbr for subtree entries,
-		// always descend into the children.
-		for (Entry<T> entry : node.children.values()) {
-			if (entry.isNode()) {
-				// Always search the subtree.
-				search(entry.child, query, results);
-			} else {
-				// For leaf entries, check if its envelope intersects the query.
-				if (entry.mbr.intersects(query)) {
-					results.add(entry.obj);
-				}
+	/*
+	 * An update happens in two steps. First, objects are taken out of, or set down
+	 * beside, existing subtrees without regard for the resulting shape. Nodes that
+	 * lose objects this way are marked dirty; their bounds and size are kept
+	 * correct, but their pivots may no longer be central. Then settle()
+	 * restores a valid shape, top-down.
+	 *
+	 * As a node's MBR depends only on which objects it holds, settle() knows its
+	 * final pivot at once and visits it only once. Reinserting misplaced objects
+	 * one at a time (as in Fig. 9 of the paper) gives the same tree, but each
+	 * reinsertion may displace objects in the level below, each of which may do the
+	 * same again, so that the work can multiply with every level.
+	 */
+
+	/**
+	 * Returns a clean tree of all objects within the given entries. Clean subtrees
+	 * that remain valid are reused without being visited. This one operation serves for
+	 * insertion, removal and bulk loading.
+	 *
+	 * @param pieces one or more entries, dirty or clean. The entries and the list
+	 *               are consumed.
+	 */
+	private Entry<T> settle(List<Entry<T>> pieces) {
+		// Build upon the largest piece, to disturb as little as possible.
+		Entry<T> base = pieces.get(0);
+		for (Entry<T> e : pieces) {
+			if (e.size() > base.size()) {
+				base = e;
 			}
 		}
+		if (pieces.size() == 1 && !base.isDirty()) {
+			return base;
+		}
+
+		Node<T> n = new Node<>();
+		for (Entry<T> e : pieces) {
+			n.include(e);
+		}
+		if (n.isConcentric()) {
+			n.bucket = base instanceof Node<T> center ? center.bucket : new ArrayList<>();
+			for (Entry<T> e : pieces) {
+				if (e instanceof Leaf<T> leaf) {
+					n.bucket.add(leaf);
+				} else if (e != base) {
+					n.bucket.addAll(((Node<T>) e).bucket);
+				}
+			}
+			return n;
+		}
+
+		n.pivotX = n.cx();
+		n.pivotY = n.cy();
+		if (base instanceof Node<T> b && b.bucket == null && isTolerable(b.pivotX, b.pivotY, n.minX, n.minY, n.maxX, n.maxY)) {
+			n.pivotX = b.pivotX;
+			n.pivotY = b.pivotY;
+		}
+		double cx = n.pivotX, cy = n.pivotY;
+		List<Entry<T>> detached = new ArrayList<>();
+		if (quadrantOf(base, cx, cy) < 0) {
+			// Keep what we can of the base's children; otherwise it moves in one piece.
+			n.children = ((Node<T>) base).children;
+			for (int q = 0; q < 5; q++) {
+				if (n.children[q] != null) {
+					n.children[q] = detach(n.children[q], q, cx, cy, detached);
+				}
+			}
+		} else {
+			n.children = newArray();
+			detached.add(base);
+		}
+
+		@SuppressWarnings("unchecked")
+		List<Entry<T>>[] parts = new List[5];
+		for (Entry<T> e : detached) {
+			place(e, cx, cy, parts);
+		}
+		for (Entry<T> e : pieces) {
+			if (e != base) {
+				place(e, cx, cy, parts);
+			}
+		}
+		for (int q = 0; q < 5; q++) {
+			Entry<T> child = n.children[q];
+			if (child != null && (parts[q] != null || child.isDirty())) {
+				addTo(parts, q, child);
+			}
+			if (parts[q] != null) {
+				n.children[q] = settle(parts[q]);
+			}
+		}
+		return n;
+	}
+
+	/** Whether a pivot is close enough to the centre of an MBR. */
+	private boolean isTolerable(double pivotX, double pivotY, double minX, double minY, double maxX, double maxY) {
+		// Doubled, as pivots are.
+		return Math.abs(minX + maxX - pivotX) <= 2 * slack * (maxX - minX) && Math.abs(minY + maxY - pivotY) <= 2 * slack * (maxY - minY);
 	}
 
 	/**
-	 * Update each node’s childCount in the tree. Call this after building the tree
-	 * (or before a knnSearch) to get up‑to‑date counts.
+	 * Returns those objects of e in quadrant q of the given pivot (dirty, or null
+	 * if there are none), adding the rest to a list as intact subtrees.
 	 */
-	private void updateCounts() {
-		computeChildCount(root);
+	private static <T> Entry<T> detach(Entry<T> e, int q, double cx, double cy, List<Entry<T>> detached) {
+		if (quadrantOf(e, cx, cy) == q) {
+			return e;
+		}
+		if (!reaches(e, q, cx, cy)) {
+			detached.add(e);
+			return null;
+		}
+		// The centroids straddle the boundary, so e is a node and is not CENTER.
+		Node<T> n = (Node<T>) e;
+		for (int i = 0; i < 5; i++) {
+			if (n.children[i] != null) {
+				n.children[i] = detach(n.children[i], q, cx, cy, detached);
+			}
+		}
+		return loosen(n);
 	}
 
-	private int computeChildCount(Node<T> node) {
-		if (node == null)
-			return 0;
+	/** Allots an entry to quadrants, splitting it only where it spans several. */
+	private static <T> void place(Entry<T> e, double cx, double cy, List<Entry<T>>[] parts) {
+		int q = quadrantOf(e, cx, cy);
+		if (q >= 0) {
+			addTo(parts, q, e);
+		} else {
+			for (Entry<T> child : ((Node<T>) e).children) {
+				if (child != null) {
+					place(child, cx, cy, parts);
+				}
+			}
+		}
+	}
+
+	@SafeVarargs
+private static <T> List<Entry<T>> listOf(Entry<T>... entries) {
+	return new ArrayList<>(Arrays.asList(entries));
+}
+
+@SuppressWarnings("unchecked")
+private static <T> Entry<T>[] newArray() {
+	return new Entry[5];
+}
+
+private static <T> void addTo(List<Entry<T>>[] parts, int q, Entry<T> e) {
+		if (parts[q] == null) {
+			parts[q] = new ArrayList<>(2);
+		}
+		parts[q].add(e);
+	}
+
+	/**
+	 * Updates and marks a node whose children have lost objects.
+	 *
+	 * @return the node, or its only child if one is left, or null if none are
+	 */
+	private static <T> Entry<T> loosen(Node<T> n) {
+		Entry<T> only = null;
 		int count = 0;
-		for (Entry<T> entry : node.children.values()) {
-			if (entry.isNode()) {
-				count += computeChildCount(entry.child);
-			} else {
+		for (Entry<T> child : n.children) {
+			if (child != null) {
+				only = child;
 				count++;
 			}
 		}
-		node.childCount = count;
-		return count;
+		if (count <= 1) {
+			return only;
+		}
+		n.recompute();
+		n.dirty = true;
+		return n;
 	}
 
+	/** Returns e without the leaf's object (dirty), or e itself if not present. */
+	private static <T> Entry<T> take(Entry<T> e, Leaf<T> leaf) {
+		if (e == null) {
+			return null;
+		}
+		if (e instanceof Leaf<T> other) {
+			return other.matches(leaf) ? null : other;
+		}
+		Node<T> n = (Node<T>) e;
+		if (n.bucket != null) {
+			for (int i = 0; i < n.bucket.size(); i++) {
+				if (n.bucket.get(i).matches(leaf)) {
+					n.bucket.remove(i);
+					n.recompute();
+					return n.bucket.size() == 1 ? n.bucket.get(0) : n;
+				}
+			}
+			return n;
+		}
+		int q = quadrant(leaf.cx, leaf.cy, n.pivotX, n.pivotY);
+		int before = n.children[q] == null ? 0 : n.children[q].size();
+		n.children[q] = take(n.children[q], leaf);
+		int after = n.children[q] == null ? 0 : n.children[q].size();
+		return after < before ? loosen(n) : n;
+	}
+
+	/* ============================== Quadrants ============================== */
+
+	/*
+	 * Centroids and pivots are held as min + max, i.e. twice the true centroid. Halving would
+	 * gain nothing, as they are only ever compared with each other.
+	 */
+
+	/** The quadrant of centroid (x, y) relative to pivot (cx, cy). */
+	static int quadrant(double x, double y, double cx, double cy) {
+		if (x > cx) {
+			return y >= cy ? NE : SE;
+		}
+		if (x < cx) {
+			return y <= cy ? SW : NW;
+		}
+		return y > cy ? NW : y < cy ? SE : EQ;
+	}
+
+	/** The quadrant holding every centroid of e, or -1 if they span several. */
+	private static int quadrantOf(Entry<?> e, double cx, double cy) {
+		int q = quadrant(e.cMinX(), e.cMinY(), cx, cy);
+		return q == quadrant(e.cMaxX(), e.cMaxY(), cx, cy) ? q : -1;
+	}
+
+	/** Whether the bounds of e's centroids overlap quadrant q. */
+	private static boolean reaches(Entry<?> e, int q, double cx, double cy) {
+		return switch (q) {
+			case NW -> e.cMinX() <= cx && e.cMaxY() > cy;
+			case NE -> e.cMaxX() > cx && e.cMaxY() >= cy;
+			case SW -> e.cMinX() < cx && e.cMinY() <= cy;
+			case SE -> e.cMaxX() >= cx && e.cMinY() < cy;
+			default -> e.cMinX() <= cx && e.cMaxX() >= cx && e.cMinY() <= cy && e.cMaxY() >= cy;
+		};
+	}
+
+	/* ============================== Structure ============================== */
+
+	/** A tree of one or more objects. */
+	abstract static class Entry<T> {
+		/** MBR. */
+		double minX, minY, maxX, maxY;
+
+		abstract int size();
+
+		/** Whether this must be settled before use; see settle(). */
+		boolean isDirty() {
+			return false;
+		}
+
+		/* Bounds of the centroids of the objects within. */
+
+		abstract double cMinX();
+
+		abstract double cMinY();
+
+		abstract double cMaxX();
+
+		abstract double cMaxY();
+
+		/** Centre of the MBR. */
+		final double cx() {
+			return minX + maxX;
+		}
+
+		final double cy() {
+			return minY + maxY;
+		}
+
+		/** Whether all objects within share a centroid. */
+		final boolean isConcentric() {
+			return cMinX() == cMaxX() && cMinY() == cMaxY();
+		}
+
+		final boolean intersects(Envelope env) {
+			return minX <= env.getMaxX() && maxX >= env.getMinX() && minY <= env.getMaxY() && maxY >= env.getMinY();
+		}
+	}
+
+	/** A single object. */
+	static final class Leaf<T> extends Entry<T> {
+		final T obj;
+		final double cx, cy;
+
+		Leaf(T obj, Envelope env) {
+			this.obj = obj;
+			minX = env.getMinX();
+			minY = env.getMinY();
+			maxX = env.getMaxX();
+			maxY = env.getMaxY();
+			cx = minX + maxX;
+			cy = minY + maxY;
+			if (env.isNull() || !Double.isFinite(cx) || !Double.isFinite(cy)) {
+				throw new IllegalArgumentException("Envelope must be non-null and finite: " + env);
+			}
+		}
+
+		boolean matches(Leaf<T> o) {
+			return minX == o.minX && minY == o.minY && maxX == o.maxX && maxY == o.maxY && (obj == null ? o.obj == null : obj.equals(o.obj));
+		}
+
+		@Override
+		int size() {
+			return 1;
+		}
+
+		@Override
+		double cMinX() {
+			return cx;
+		}
+
+		@Override
+		double cMinY() {
+			return cy;
+		}
+
+		@Override
+		double cMaxX() {
+			return cx;
+		}
+
+		@Override
+		double cMaxY() {
+			return cy;
+		}
+	}
+
+	/** Two or more objects: either a NORMAL node or a CENTER node. */
+	static final class Node<T> extends Entry<T> {
+		/** Children by quadrant, at least two non-null. Null for a CENTER node. */
+		Entry<T>[] children;
+		/** Objects sharing a centroid. Null for a NORMAL node. */
+		List<Leaf<T>> bucket;
+		/** The point dividing the quadrants of a NORMAL node (doubled). */
+		double pivotX, pivotY;
+		private double cMinX, cMinY, cMaxX, cMaxY;
+		private int size;
+		private boolean dirty;
+
+		Node() {
+			clear();
+		}
+
+		private void clear() {
+			minX = minY = cMinX = cMinY = Double.POSITIVE_INFINITY;
+			maxX = maxY = cMaxX = cMaxY = Double.NEGATIVE_INFINITY;
+			size = 0;
+		}
+
+		/** Extends the bounds and size (but not the children) to cover an entry. */
+		void include(Entry<T> e) {
+			minX = Math.min(minX, e.minX);
+			minY = Math.min(minY, e.minY);
+			maxX = Math.max(maxX, e.maxX);
+			maxY = Math.max(maxY, e.maxY);
+			cMinX = Math.min(cMinX, e.cMinX());
+			cMinY = Math.min(cMinY, e.cMinY());
+			cMaxX = Math.max(cMaxX, e.cMaxX());
+			cMaxY = Math.max(cMaxY, e.cMaxY());
+			size += e.size();
+		}
+
+		void recompute() {
+			clear();
+			for (Entry<T> e : bucket != null ? bucket : Arrays.asList(children)) {
+				if (e != null) {
+					include(e);
+				}
+			}
+		}
+
+		@Override
+		int size() {
+			return size;
+		}
+
+		@Override
+		boolean isDirty() {
+			return dirty;
+		}
+
+		@Override
+		double cMinX() {
+			return cMinX;
+		}
+
+		@Override
+		double cMinY() {
+			return cMinY;
+		}
+
+		@Override
+		double cMaxX() {
+			return cMaxX;
+		}
+
+		@Override
+		double cMaxY() {
+			return cMaxY;
+		}
+	}
+
+	private static final class Candidate<T> implements Comparable<Candidate<T>> {
+		final Entry<T> entry;
+		final double distSq;
+
+		Candidate(Entry<T> e, Coordinate p) {
+			entry = e;
+			double dx = Math.max(0, Math.max(e.minX - p.x, p.x - e.maxX));
+			double dy = Math.max(0, Math.max(e.minY - p.y, p.y - e.maxY));
+			distSq = dx * dx + dy * dy;
+		}
+
+		@Override
+		public int compareTo(Candidate<T> o) {
+			return Double.compare(distSq, o.distSq);
+		}
+	}
 }
