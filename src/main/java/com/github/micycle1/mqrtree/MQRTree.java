@@ -132,6 +132,14 @@ public class MQRTree<T> {
 	/**
 	 * Inserts an object.
 	 *
+	 * <p>
+	 * Insert objects in whatever order you have them; there is no need to shuffle or
+	 * sort. Insertion is slowest when objects keep extending the area covered by the
+	 * tree (say, points sorted by x), as the tree must then reorganise itself more
+	 * often, and an occasional insertion may take much longer than the rest. Even
+	 * so, the tree does not become lopsided, unlike a simple k-d tree. To insert many
+	 * objects at once, prefer {@link #insertAll}.
+	 *
 	 * @throws IllegalArgumentException if the envelope is null (empty) or not finite
 	 */
 	public void insert(T obj, Envelope env) {
@@ -247,6 +255,10 @@ public class MQRTree<T> {
 			results.add(leaf.obj);
 			return;
 		}
+		if (e.isWithin(query)) {
+			collect(e, results); // no need to test anything inside
+			return;
+		}
 		Node<T> n = (Node<T>) e;
 		if (n.bucket != null) {
 			for (Leaf<T> leaf : n.bucket) {
@@ -256,6 +268,26 @@ public class MQRTree<T> {
 			for (Entry<T> child : n.children) {
 				if (child != null) {
 					search(child, query, results);
+				}
+			}
+		}
+	}
+
+	/** Adds every object within e to the results. */
+	private static <T> void collect(Entry<T> e, List<T> results) {
+		if (e instanceof Leaf<T> leaf) {
+			results.add(leaf.obj);
+			return;
+		}
+		Node<T> n = (Node<T>) e;
+		if (n.bucket != null) {
+			for (Leaf<T> leaf : n.bucket) {
+				results.add(leaf.obj);
+			}
+		} else {
+			for (Entry<T> child : n.children) {
+				if (child != null) {
+					collect(child, results);
 				}
 			}
 		}
@@ -538,6 +570,10 @@ private static <T> void addTo(List<Entry<T>>[] parts, int q, Entry<T> e) {
 
 		final boolean intersects(Envelope env) {
 			return minX <= env.getMaxX() && maxX >= env.getMinX() && minY <= env.getMaxY() && maxY >= env.getMinY();
+		}
+
+		final boolean isWithin(Envelope env) {
+			return minX >= env.getMinX() && maxX <= env.getMaxX() && minY >= env.getMinY() && maxY <= env.getMaxY();
 		}
 	}
 
