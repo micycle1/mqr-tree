@@ -6,15 +6,18 @@ import java.util.List;
 import java.util.Random;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.index.quadtree.Quadtree;
 import org.locationtech.jts.index.strtree.STRtree;
 
+import com.github.micycle1.mqrtree.MQRTree.Split;
+
 /**
  * Compares {@link MQRTree} with the JTS indexes. Run as a main class; takes
- * about half a minute.
+ * about a minute.
  */
 public class MQRTreeBenchmark {
 
@@ -47,13 +50,9 @@ public class MQRTreeBenchmark {
 		System.out.printf("%n%s (n = %d)%n%-26s %12s %12s %12s %12s%n", title, N, "", "build", "search", "10-nn", "remove");
 		System.out.printf("%-26s %12s %12s %12s %12s%n", "", "us/object", "us/query", "us/query", "us/object");
 
-		for (double slack : new double[] { 0, 0.1 }) {
-			measure("MQRTree(" + slack + ")", data, queries, d -> {
-				MQRTree<Envelope> t = new MQRTree<>(slack);
-				d.forEach(e -> t.insert(e, e));
-				return t;
-			}, MQRTree::search, (t, p) -> t.knnSearch(p, 10), t -> data.forEach(e -> t.remove(e, e)));
-		}
+		measureInserts("MQRTree", data, queries, MQRTree::new);
+		measureInserts("MQRTree, slack 0", data, queries, () -> new MQRTree<>(0));
+		measureInserts("MQRTree, paper's nodes", data, queries, () -> new MQRTree<>(0.1, 1, Split.MBR));
 		measure("MQRTree.build", data, queries, d -> MQRTree.<Envelope>build(d, e -> e), MQRTree::search, (t, p) -> t.knnSearch(p, 10),
 				null);
 		measure("JTS Quadtree", data, queries, d -> {
@@ -75,6 +74,14 @@ public class MQRTreeBenchmark {
 			t.build();
 			return t;
 		}, (t, q) -> t.query(q), null, null);
+	}
+
+	private static void measureInserts(String name, List<Envelope> data, List<Envelope> queries, Supplier<MQRTree<Envelope>> tree) {
+		measure(name, data, queries, d -> {
+			MQRTree<Envelope> t = tree.get();
+			d.forEach(e -> t.insert(e, e));
+			return t;
+		}, MQRTree::search, (t, p) -> t.knnSearch(p, 10), t -> data.forEach(e -> t.remove(e, e)));
 	}
 
 	private interface Query<I, Q> {

@@ -6,9 +6,9 @@ import static com.github.micycle1.mqrtree.ReferenceTree.mbr;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -23,25 +23,22 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.function.Function;
 import java.util.function.ToDoubleFunction;
-import java.util.stream.DoubleStream;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
 
+import com.github.micycle1.mqrtree.MQRTree.Bucket;
 import com.github.micycle1.mqrtree.MQRTree.Entry;
-import com.github.micycle1.mqrtree.MQRTree.Leaf;
 import com.github.micycle1.mqrtree.MQRTree.Node;
-import com.github.micycle1.mqrtree.ReferenceTree.Center;
+import com.github.micycle1.mqrtree.MQRTree.Split;
 import com.github.micycle1.mqrtree.ReferenceTree.Item;
 import com.github.micycle1.mqrtree.ReferenceTree.Normal;
 import com.github.micycle1.mqrtree.ReferenceTree.Ref;
-import com.github.micycle1.mqrtree.ReferenceTree.Single;
 
 /**
  * Property-based tests of the tree's structure. Every update goes through a
@@ -51,7 +48,17 @@ import com.github.micycle1.mqrtree.ReferenceTree.Single;
  */
 public class MQRTreeInvariantTest {
 
-	private static final double[] SLACKS = { 0, 0.1, 0.45 };
+	/** The parameters of a tree. */
+	record Config(double slack, int capacity, Split split) {
+	}
+
+	/** Capacities are mostly small, so that small trees have several levels. */
+	static List<Config> configs() {
+		return List.of(new Config(0, 1, Split.MBR), new Config(0.1, 1, Split.MBR), new Config(0.45, 3, Split.MBR), //
+				new Config(0, 3, Split.CENTROIDS), new Config(0.45, 2, Split.CENTROIDS), //
+				new Config(0, 2, Split.ADAPTIVE), new Config(0.1, 1, Split.ADAPTIVE), new Config(0.45, 4, Split.ADAPTIVE),
+				new Config(MQRTree.DEFAULT_SLACK, MQRTree.DEFAULT_CAPACITY, Split.ADAPTIVE));
+	}
 
 	private static final String[] QUADRANTS = { "NW", "NE", "SW", "SE", "EQ" };
 
@@ -112,7 +119,7 @@ public class MQRTreeInvariantTest {
 		abstract Envelope next(Random r);
 	}
 
-	/** Every kind of data, with every slack. */
+	/** Every kind of data, with every configuration. */
 	static Stream<Arguments> cases() {
 		Map<String, Function<Random, Envelope>> kinds = new LinkedHashMap<>();
 		for (Awkward a : Awkward.values()) {
@@ -121,17 +128,17 @@ public class MQRTreeInvariantTest {
 		for (MQRTreeTest.Data d : MQRTreeTest.Data.values()) {
 			kinds.put(d.name(), d::next);
 		}
-		return kinds.entrySet().stream().flatMap(k -> DoubleStream.of(SLACKS).mapToObj(s -> Arguments.of(k.getKey(), s, k.getValue())));
+		return kinds.entrySet().stream().flatMap(k -> configs().stream().map(c -> Arguments.of(k.getKey(), c, k.getValue())));
 	}
 
 	/* ================================ Tests ================================ */
 
 	/** Every public update, interleaved, as the tree repeatedly grows and shrinks. */
-	@ParameterizedTest(name = "{0}, slack {1}")
+	@ParameterizedTest(name = "{0}, {1}")
 	@MethodSource("cases")
-	public void testMixedUpdates(String kind, double slack, Function<Random, Envelope> data) {
+	public void testMixedUpdates(String kind, Config config, Function<Random, Envelope> data) {
 		for (int seed = 0; seed < 3; seed++) {
-			Subject s = new Subject(kind, slack, seed);
+			Subject s = new Subject(kind, config, seed);
 			Random r = s.r;
 			for (int i = 0; i < 160; i++) {
 				boolean growing = i / 40 % 2 == 0;
@@ -162,11 +169,11 @@ public class MQRTreeInvariantTest {
 	 * Outliers come and go on opposite sides, so that the centre swings to and fro,
 	 * further each time and then less far.
 	 */
-	@ParameterizedTest(name = "{0}, slack {1}")
+	@ParameterizedTest(name = "{0}, {1}")
 	@MethodSource("cases")
-	public void testAlternatingOppositeEdges(String kind, double slack, Function<Random, Envelope> data) {
+	public void testAlternatingOppositeEdges(String kind, Config config, Function<Random, Envelope> data) {
 		for (int seed = 0; seed < 2; seed++) {
-			Subject s = new Subject(kind, slack, seed);
+			Subject s = new Subject(kind, config, seed);
 			for (int i = 0; i < 30; i++) {
 				s.insert(s.item(data.apply(s.r)));
 			}
@@ -193,12 +200,12 @@ public class MQRTreeInvariantTest {
 	}
 
 	/** The MBR contracts with nearly every removal, from each side in turn. */
-	@ParameterizedTest(name = "{0}, slack {1}")
+	@ParameterizedTest(name = "{0}, {1}")
 	@MethodSource("cases")
-	public void testRemovingExtremalObjects(String kind, double slack, Function<Random, Envelope> data) {
+	public void testRemovingExtremalObjects(String kind, Config config, Function<Random, Envelope> data) {
 		List<ToDoubleFunction<Envelope>> reaches = List.of(e -> -e.getMinX(), Envelope::getMaxX, e -> -e.getMinY(), Envelope::getMaxY);
 		for (int seed = 0; seed < 5; seed++) {
-			Subject s = new Subject(kind, slack, seed);
+			Subject s = new Subject(kind, config, seed);
 			List<Item> batch = new ArrayList<>();
 			for (int i = 0; i < 60; i++) {
 				batch.add(s.item(data.apply(s.r)));
@@ -214,12 +221,12 @@ public class MQRTreeInvariantTest {
 
 	/** Nested rectangles make the deepest trees; each shares the given corner. */
 	@ParameterizedTest
-	@ValueSource(doubles = { 0, 0.1, 0.45 })
-	public void testNestedRectanglesSharingACorner(double slack) {
+	@MethodSource("configs")
+	public void testNestedRectanglesSharingACorner(Config config) {
 		for (int sx : new int[] { -1, 1 }) {
 			for (int sy : new int[] { -1, 1 }) {
 				for (boolean outwards : new boolean[] { true, false }) {
-					Subject s = new Subject("nested towards " + sx + "," + sy, slack, 0);
+					Subject s = new Subject("nested towards " + sx + "," + sy, config, 0);
 					List<Item> items = new ArrayList<>();
 					for (int i = 1; i <= 50; i++) {
 						items.add(s.item(new Envelope(0, sx * i, 0, sy * i)));
@@ -237,21 +244,21 @@ public class MQRTreeInvariantTest {
 		}
 	}
 
-	/** A CENTER node at the root becomes a NORMAL node, and then CENTER again. */
+	/** A bucket at the root becomes a node, and then a bucket again. */
 	@ParameterizedTest
-	@ValueSource(doubles = { 0, 0.1, 0.45 })
-	public void testCenterRootRoundTrip(double slack) {
+	@MethodSource("configs")
+	public void testCenterRootRoundTrip(Config config) {
 		for (Envelope intruder : List.of(box(1, 0, 0, 0), box(0, -1, 9, 9), box(100, 100, 5, 5), box(-3, 0, 1, 50))) {
-			Subject s = new Subject("intruder " + intruder, slack, 0);
+			Subject s = new Subject("intruder " + intruder, config, 0);
 			List<Item> concentric = List.of(s.item(box(0, 0, 4, 4)), s.item(box(0, 0, 8, 1)), s.item(box(0, 0, 1, 8)), s.item(box(0, 0, 0, 0)));
 			concentric.forEach(s::insert);
-			assertCenter(s.tree.root, concentric);
+			assertBucket(s.tree.root, concentric);
 
 			Item other = s.item(intruder);
 			s.insert(other);
-			assertNotNull(assertInstanceOf(Node.class, s.tree.root).children);
+			assertEquals(config.capacity < s.present.size(), s.tree.root instanceof Node);
 			s.remove(other);
-			assertCenter(s.tree.root, concentric);
+			assertBucket(s.tree.root, concentric);
 
 			// The same, but the bucket changes while the intruder is there.
 			Item another = s.item(box(0, 0, 20, 20));
@@ -259,51 +266,53 @@ public class MQRTreeInvariantTest {
 			s.insert(another);
 			s.remove(concentric.get(0));
 			s.remove(other);
-			assertCenter(s.tree.root, List.of(concentric.get(1), concentric.get(2), concentric.get(3), another));
+			assertBucket(s.tree.root, List.of(concentric.get(1), concentric.get(2), concentric.get(3), another));
 
-			// A bucket of one is no longer a node.
+			// Down to one object.
 			s.remove(another);
 			s.remove(concentric.get(1));
 			s.remove(concentric.get(2));
-			assertInstanceOf(Leaf.class, s.tree.root);
+			assertBucket(s.tree.root, List.of(concentric.get(3)));
 		}
 	}
 
-	/** The same for a CENTER node deeper in the tree. */
+	/** The same for a bucket deeper in the tree. */
 	@ParameterizedTest
-	@ValueSource(doubles = { 0, 0.1, 0.45 })
-	public void testCenterSubtreeRoundTrip(double slack) {
-		Subject s = new Subject("subtree", slack, 0);
+	@MethodSource("configs")
+	public void testCenterSubtreeRoundTrip(Config config) {
+		// With a larger capacity, the bucket need not be concentric.
+		assumeTrue(config.capacity <= 3);
+		Subject s = new Subject("subtree", config, 0);
 		s.insert(s.item(box(100, 100, 0, 0)));
 		s.insert(s.item(box(-100, -100, 0, 0)));
 		List<Item> concentric = List.of(s.item(box(50, 50, 4, 4)), s.item(box(50, 50, 8, 1)), s.item(box(50, 50, 1, 8)));
 		concentric.forEach(s::insert);
-		assertCenter(holder(s.tree.root, concentric.get(0)), concentric);
+		assertBucket(holder(s.tree.root, concentric.get(0)), concentric);
 
 		for (Envelope intruder : List.of(box(51, 50, 0, 0), box(50, 49, 1, 1), box(48, 52, 30, 30))) {
 			Item other = s.item(intruder);
 			s.insert(other);
-			assertCenter(holder(s.tree.root, concentric.get(0)), concentric);
+			assertBucket(holder(s.tree.root, concentric.get(0)), concentric);
 			s.remove(other);
-			assertCenter(holder(s.tree.root, concentric.get(0)), concentric);
+			assertBucket(holder(s.tree.root, concentric.get(0)), concentric);
 		}
 	}
 
 	/** Which quadrant owns each boundary, stated without reference to any code. */
 	@Test
 	public void testObjectsExactlyOnBoundaries() {
-		Subject s = new Subject("compass", 0, 0);
+		Subject s = new Subject("compass", new Config(0, 1, Split.MBR), 0);
 		Item frame = s.item(box(0, 0, 8, 8)), n = s.item(box(0, 4, 1, 1)), e = s.item(box(4, 0, 1, 1)), south = s.item(box(0, -4, 1, 1)),
 				w = s.item(box(-4, 0, 1, 1));
 		for (Item i : List.of(n, e, south, w, frame)) {
 			s.insert(i);
 		}
-		Entry<Item>[] children = ((Node<Item>) s.tree.root).children;
-		assertEquals(n, ((Leaf<Item>) children[MQRTree.NW]).obj);
-		assertEquals(e, ((Leaf<Item>) children[MQRTree.NE]).obj);
-		assertEquals(south, ((Leaf<Item>) children[MQRTree.SE]).obj);
-		assertEquals(w, ((Leaf<Item>) children[MQRTree.SW]).obj);
-		assertEquals(frame, ((Leaf<Item>) children[MQRTree.EQ]).obj);
+		Entry[] children = ((Node) s.tree.root).children;
+		assertBucket(children[MQRTree.NW], List.of(n));
+		assertBucket(children[MQRTree.NE], List.of(e));
+		assertBucket(children[MQRTree.SE], List.of(south));
+		assertBucket(children[MQRTree.SW], List.of(w));
+		assertBucket(children[MQRTree.EQ], List.of(frame));
 	}
 
 	/** The reference must itself be right: Fig. 10 of the paper. */
@@ -312,9 +321,13 @@ public class MQRTreeInvariantTest {
 		Item[] o = { new Item(1, new Envelope(85, 200, 180, 360)), new Item(2, new Envelope(310, 510, 240, 330)),
 				new Item(3, new Envelope(170, 340, 120, 240)), new Item(4, new Envelope(0, 115, 0, 90)), new Item(5, new Envelope(255, 405, 60, 150)),
 				new Item(6, new Envelope(390, 470, 0, 90)) };
-		Ref five = new Normal(255 + 470, 0 + 150, Arrays.asList(new Single(o[4]), null, null, new Single(o[5]), null));
-		assertEquals(new Normal(0 + 510, 0 + 360, Arrays.asList(new Single(o[0]), new Single(o[1]), new Single(o[3]), five, new Single(o[2]))),
-				ReferenceTree.build(Arrays.asList(o)));
+		Ref five = new Normal(255 + 470, 0 + 150, Arrays.asList(leaf(o[4]), null, null, leaf(o[5]), null));
+		assertEquals(new Normal(0 + 510, 0 + 360, Arrays.asList(leaf(o[0]), leaf(o[1]), leaf(o[3]), five, leaf(o[2]))),
+				ReferenceTree.build(Arrays.asList(o), 1, Split.MBR));
+	}
+
+	private static Ref leaf(Item item) {
+		return new ReferenceTree.Leaf(List.of(item));
 	}
 
 	/* =============================== Subject =============================== */
@@ -324,15 +337,15 @@ public class MQRTreeInvariantTest {
 		final MQRTree<Item> tree;
 		final List<Item> present = new ArrayList<>();
 		final Random r;
-		private final double slack;
+		private final Config config;
 		private final String context;
 		private int nextId, updates;
 
-		Subject(String kind, double slack, int seed) {
-			this.tree = new MQRTree<>(slack);
-			this.slack = slack;
+		Subject(String kind, Config config, int seed) {
+			this.tree = new MQRTree<>(config.slack, config.capacity, config.split);
+			this.config = config;
 			this.r = new Random(seed);
-			this.context = kind + ", slack " + slack + ", seed " + seed;
+			this.context = kind + ", " + config + ", seed " + seed;
 		}
 
 		/** An object not yet inserted. */
@@ -375,6 +388,14 @@ public class MQRTreeInvariantTest {
 					Envelope wrong = new Envelope(item.env());
 					wrong.expandBy(Math.max(1, Math.ulp(wrong.getMaxX()) * 4));
 					assertFalse(tree.remove(item, wrong));
+					// Only one coordinate wrong, which the search may not notice on the way.
+					Envelope e = item.env();
+					for (Envelope near : List.of(new Envelope(Math.nextDown(e.getMinX()), e.getMaxX(), e.getMinY(), e.getMaxY()),
+							new Envelope(e.getMinX(), Math.nextUp(e.getMaxX()), e.getMinY(), e.getMaxY()),
+							new Envelope(e.getMinX(), e.getMaxX(), Math.nextDown(e.getMinY()), e.getMaxY()),
+							new Envelope(e.getMinX(), e.getMaxX(), e.getMinY(), Math.nextUp(e.getMaxY())))) {
+						assertFalse(tree.remove(item, near));
+					}
 				}
 			});
 		}
@@ -395,10 +416,10 @@ public class MQRTreeInvariantTest {
 			if (present.isEmpty()) {
 				assertNull(tree.root);
 			} else {
-				assertEquals(count(present), count(checkInvariants(tree.root, slack, "root")), "contents");
+				assertEquals(count(present), count(checkInvariants(tree.root, config, "root")), "contents");
 			}
-			if (slack == 0) {
-				checkSame(ReferenceTree.build(present), tree.root, "root");
+			if (config.slack == 0) {
+				checkSame(ReferenceTree.build(present, config.capacity, config.split), tree.root, "root");
 			}
 			for (int i = 0; i < 2; i++) {
 				checkRangeSearch();
@@ -444,55 +465,68 @@ public class MQRTreeInvariantTest {
 	/* =============================== Checks ================================ */
 
 	/**
-	 * Checks all that must hold with any slack, recomputing everything from the
-	 * objects beneath each node, and returns those objects.
+	 * Checks all that must hold for any configuration, recomputing everything from
+	 * the objects beneath each node, and returns those objects.
 	 */
-	private static List<Item> checkInvariants(Entry<Item> e, double slack, String path) {
-		assertFalse(e.isDirty(), () -> path + " is dirty");
+	private static List<Item> checkInvariants(Entry e, Config config, String path) {
 		List<Item> contents = new ArrayList<>();
-		if (e instanceof Leaf<Item> leaf) {
-			contents.add(leaf.obj);
+		if (e instanceof Bucket bucket) {
+			contents.addAll(items(bucket));
+			assertFalse(contents.isEmpty(), () -> path + " is empty");
+			assertTrue(contents.size() <= config.capacity || ReferenceTree.isConcentric(contents), () -> path + " is over capacity");
+			for (int i = 0; i < bucket.size; i++) {
+				Envelope env = contents.get(i).env();
+				checkBounds(path + " object " + i, env.getMinX(), env.getMinY(), env.getMaxX(), env.getMaxY(), Arrays.copyOfRange(bucket.coords, 4 * i, 4 * i + 4));
+			}
+			for (int i = bucket.size; i < bucket.items.length; i++) {
+				assertNull(bucket.items[i], () -> path + " retains a removed object");
+			}
 		} else {
-			Node<Item> n = (Node<Item>) e;
-			assertTrue((n.bucket == null) != (n.children == null), () -> path + " must be either NORMAL or CENTER");
-			if (n.bucket != null) {
-				for (Leaf<Item> leaf : n.bucket) {
-					contents.addAll(checkInvariants(leaf, slack, path + "/bucket"));
-				}
-				assertTrue(contents.size() >= 2, () -> path + " has a bucket of " + contents.size());
-				Envelope first = contents.get(0).env();
-				assertTrue(contents.stream().allMatch(i -> cx(i.env()) == cx(first) && cy(i.env()) == cy(first)), () -> path + " is not concentric");
-			} else {
-				assertEquals(5, n.children.length);
-				assertTrue(Arrays.stream(n.children).filter(Objects::nonNull).count() >= 2, () -> path + " has fewer than 2 children");
-				for (int q = 0; q < 5; q++) {
-					if (n.children[q] != null) {
-						String childPath = path + "/" + QUADRANTS[q];
-						for (Item i : checkInvariants(n.children[q], slack, childPath)) {
-							assertEquals(q, ReferenceTree.quadrant(cx(i.env()), cy(i.env()), n.pivotX, n.pivotY), () -> "quadrant of " + i + " at " + childPath);
-							contents.add(i);
-						}
+			Node n = (Node) e;
+			assertEquals(5, n.children.length);
+			assertTrue(Arrays.stream(n.children).filter(Objects::nonNull).count() >= 2, () -> path + " has fewer than 2 children");
+			for (int q = 0; q < 5; q++) {
+				if (n.children[q] != null) {
+					String childPath = path + "/" + QUADRANTS[q];
+					for (Item i : checkInvariants(n.children[q], config, childPath)) {
+						assertEquals(q, ReferenceTree.quadrant(cx(i.env()), cy(i.env()), n.pivotX, n.pivotY), () -> "quadrant of " + i + " at " + childPath);
+						contents.add(i);
 					}
 				}
 			}
-		}
-
-		Envelope mbr = mbr(contents);
-		assertEquals(contents.size(), e.size(), () -> path + " size");
-		checkBounds(path + " MBR", mbr.getMinX(), mbr.getMinY(), mbr.getMaxX(), mbr.getMaxY(), e.minX, e.minY, e.maxX, e.maxY);
-		checkBounds(path + " centroid bounds", contents.stream().mapToDouble(i -> cx(i.env())).min().getAsDouble(),
-				contents.stream().mapToDouble(i -> cy(i.env())).min().getAsDouble(), contents.stream().mapToDouble(i -> cx(i.env())).max().getAsDouble(),
-				contents.stream().mapToDouble(i -> cy(i.env())).max().getAsDouble(), e.cMinX(), e.cMinY(), e.cMaxX(), e.cMaxY());
-
-		if (e instanceof Node<Item> n && n.children != null) {
-			// Pivots and centroids are both doubled. With a slack of 0 they must be equal.
-			assertTrue(Math.abs(cx(mbr) - n.pivotX) <= 2 * slack * mbr.getWidth(), () -> path + " pivot x is " + n.pivotX + ", centre " + cx(mbr));
-			assertTrue(Math.abs(cy(mbr) - n.pivotY) <= 2 * slack * mbr.getHeight(), () -> path + " pivot y is " + n.pivotY + ", centre " + cy(mbr));
+			assertTrue(contents.size() > config.capacity, () -> path + " should be a bucket");
+			assertFalse(ReferenceTree.isConcentric(contents), () -> path + " should be a bucket");
+			checkBounds(path + " centroid bounds", ReferenceTree.minCx(contents), ReferenceTree.minCy(contents), ReferenceTree.maxCx(contents),
+					ReferenceTree.maxCy(contents), n.cMinX, n.cMinY, n.cMaxX, n.cMaxY);
+			checkPivot(n, contents, config, path);
 			if (contents.stream().allMatch(i -> i.env().getWidth() == 0 && i.env().getHeight() == 0)) {
 				checkNoOverlap(n, path);
 			}
 		}
+
+		Envelope mbr = mbr(contents);
+		assertEquals(contents.size(), e.size, () -> path + " size");
+		checkBounds(path + " MBR", mbr.getMinX(), mbr.getMinY(), mbr.getMaxX(), mbr.getMaxY(), e.minX, e.minY, e.maxX, e.maxY);
 		return contents;
+	}
+
+	/** Pivots and centroids are both doubled. With a slack of 0 they must be equal; otherwise, near enough, or changed too little since. */
+	private static void checkPivot(Node n, List<Item> contents, Config config, String path) {
+		double minCx = ReferenceTree.minCx(contents), maxCx = ReferenceTree.maxCx(contents), minCy = ReferenceTree.minCy(contents),
+				maxCy = ReferenceTree.maxCy(contents);
+		Envelope mbr = mbr(contents);
+		boolean tooSoon = n.updates < config.slack * contents.size();
+		boolean nearMbr = Math.abs(cx(mbr) - n.pivotX) <= 2 * config.slack * mbr.getWidth()
+				&& Math.abs(cy(mbr) - n.pivotY) <= 2 * config.slack * mbr.getHeight();
+		boolean nearCentroids = Math.abs((minCx + maxCx) / 2 - n.pivotX) <= config.slack * (maxCx - minCx)
+				&& Math.abs((minCy + maxCy) / 2 - n.pivotY) <= config.slack * (maxCy - minCy);
+		boolean valid = switch (config.split) {
+			case MBR -> nearMbr;
+			case CENTROIDS -> nearCentroids;
+			case ADAPTIVE -> ReferenceTree.isNearCorner(cx(mbr), cy(mbr), contents, 0.1) ? nearCentroids : nearMbr;
+		};
+		assertTrue(valid || tooSoon, () -> path + " pivot is " + n.pivotX + ", " + n.pivotY + " for " + contents);
+		assertTrue(n.pivotX >= minCx && n.pivotX <= maxCx && n.pivotY >= minCy && n.pivotY <= maxCy, () -> path + " pivot is outside the centroids");
 	}
 
 	/** Compared as primitives, as 0.0 and -0.0 are equally good. */
@@ -502,10 +536,10 @@ public class MQRTreeInvariantTest {
 	}
 
 	/** Siblings may not even touch. */
-	private static void checkNoOverlap(Node<Item> n, String path) {
+	private static void checkNoOverlap(Node n, String path) {
 		for (int i = 0; i < 5; i++) {
 			for (int j = i + 1; j < 5; j++) {
-				Entry<Item> a = n.children[i], b = n.children[j];
+				Entry a = n.children[i], b = n.children[j];
 				if (a != null && b != null) {
 					String pair = path + ": " + QUADRANTS[i] + " overlaps " + QUADRANTS[j];
 					assertTrue(a.maxX < b.minX || b.maxX < a.minX || a.maxY < b.minY || b.maxY < a.minY, pair);
@@ -515,20 +549,14 @@ public class MQRTreeInvariantTest {
 	}
 
 	/** Checks that a tree has exactly the structure of the reference. */
-	private static void checkSame(Ref expected, Entry<Item> actual, String path) {
+	private static void checkSame(Ref expected, Entry actual, String path) {
 		if (expected == null) {
 			assertNull(actual, () -> path + " should be empty");
-		} else if (expected instanceof Single single) {
-			assertInstanceOf(Leaf.class, actual, path);
-			assertEquals(single.item(), ((Leaf<Item>) actual).obj, path);
-		} else if (expected instanceof Center center) {
-			assertInstanceOf(Node.class, actual, path);
-			assertCenter(actual, center.items());
+		} else if (expected instanceof ReferenceTree.Leaf leaf) {
+			assertBucket(actual, leaf.items());
 		} else {
 			Normal normal = (Normal) expected;
-			assertInstanceOf(Node.class, actual, path);
-			Node<Item> n = (Node<Item>) actual;
-			assertNotNull(n.children, () -> path + " should be NORMAL");
+			Node n = assertInstanceOf(Node.class, actual, path);
 			assertTrue(normal.pivotX() == n.pivotX && normal.pivotY() == n.pivotY, () -> path + " pivot");
 			for (int q = 0; q < 5; q++) {
 				checkSame(normal.children().get(q), n.children[q], path + "/" + QUADRANTS[q]);
@@ -536,21 +564,24 @@ public class MQRTreeInvariantTest {
 		}
 	}
 
-	private static void assertCenter(Entry<Item> e, List<Item> expected) {
-		Node<Item> n = (Node<Item>) e;
-		assertNotNull(n.bucket, "should be CENTER");
-		assertEquals(count(expected), count(n.bucket.stream().map(l -> l.obj).toList()), "bucket");
+	private static void assertBucket(Entry e, List<Item> expected) {
+		assertEquals(count(expected), count(items(assertInstanceOf(Bucket.class, e))), "bucket");
 	}
 
-	/** The CENTER node holding an item, or null. */
-	private static Entry<Item> holder(Entry<Item> e, Item item) {
-		if (!(e instanceof Node<Item> n)) {
-			return null;
+	private static List<Item> items(Bucket b) {
+		List<Item> items = new ArrayList<>();
+		for (int i = 0; i < b.size; i++) {
+			items.add(b.item(i));
 		}
-		if (n.bucket != null) {
-			return n.bucket.stream().anyMatch(l -> l.obj.equals(item)) ? n : null;
+		return items;
+	}
+
+	/** The bucket holding an item, or null. */
+	private static Entry holder(Entry e, Item item) {
+		if (e instanceof Bucket b) {
+			return items(b).contains(item) ? b : null;
 		}
-		return Arrays.stream(n.children).map(c -> holder(c, item)).filter(Objects::nonNull).findFirst().orElse(null);
+		return e == null ? null : Arrays.stream(((Node) e).children).map(c -> holder(c, item)).filter(Objects::nonNull).findFirst().orElse(null);
 	}
 
 	/** An unordered multiset. */

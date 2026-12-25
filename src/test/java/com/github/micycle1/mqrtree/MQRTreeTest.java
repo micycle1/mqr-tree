@@ -3,14 +3,18 @@ package com.github.micycle1.mqrtree;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Random;
 import java.util.stream.Collectors;
 
@@ -20,9 +24,10 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
 
+import com.github.micycle1.mqrtree.MQRTree.Bucket;
 import com.github.micycle1.mqrtree.MQRTree.Entry;
-import com.github.micycle1.mqrtree.MQRTree.Leaf;
 import com.github.micycle1.mqrtree.MQRTree.Node;
+import com.github.micycle1.mqrtree.MQRTree.Split;
 
 public class MQRTreeTest {
 
@@ -115,7 +120,7 @@ public class MQRTreeTest {
 			Random r = new Random(seed);
 			List<Item> pending = items(data, 150, r);
 			List<Item> present = new ArrayList<>();
-			MQRTree<Item> tree = new MQRTree<>(0);
+			MQRTree<Item> tree = paperTree(0);
 			while (!pending.isEmpty()) {
 				if (!present.isEmpty() && r.nextInt(3) == 0) {
 					Item item = present.remove(r.nextInt(present.size()));
@@ -149,7 +154,7 @@ public class MQRTreeTest {
 				pending.sort((a, b) -> Double.compare(a.env.getMinX(), b.env.getMinX()));
 			}
 			List<Item> present = new ArrayList<>();
-			MQRTree<Item> tree = new MQRTree<>(slack);
+			MQRTree<Item> tree = paperTree(slack);
 			while (!pending.isEmpty() || !present.isEmpty()) {
 				if (pending.isEmpty() || !present.isEmpty() && r.nextInt(3) == 0) {
 					Item item = present.remove(r.nextInt(present.size()));
@@ -174,14 +179,16 @@ public class MQRTreeTest {
 	public void testLargerTrees(Data data) {
 		Random r = new Random(7);
 		List<Item> items = items(data, 5000, r);
-		assertCanonical(items, MQRTree.build(items, Item::env));
+		MQRTree<Item> bulk = paperTree(0);
+		bulk.insertAll(items, Item::env);
+		assertCanonical(items, bulk);
 		for (int order = 0; order < 3; order++) {
 			if (order == 1) {
 				items.sort((a, b) -> Double.compare(a.env.getMinX(), b.env.getMinX()));
 			} else if (order == 2) {
 				Collections.shuffle(items, r);
 			}
-			MQRTree<Item> tree = new MQRTree<>(0);
+			MQRTree<Item> tree = paperTree(0);
 			items.forEach(i -> tree.insert(i, i.env));
 			assertCanonical(items, tree);
 		}
@@ -190,7 +197,8 @@ public class MQRTreeTest {
 	@ParameterizedTest
 	@EnumSource
 	public void testQueriesMatchBruteForce(Data data) {
-		assertQueriesMatchBruteForce(data, new MQRTree<>(0));
+		assertQueriesMatchBruteForce(data, paperTree(0));
+		assertQueriesMatchBruteForce(data, new MQRTree<>(0.1, 3, Split.CENTROIDS));
 		assertQueriesMatchBruteForce(data, new MQRTree<>());
 	}
 
@@ -220,7 +228,7 @@ public class MQRTreeTest {
 		for (int seed = 0; seed < 40; seed++) {
 			Random r = new Random(seed);
 			double slack = seed % 2 == 0 ? 0 : 0.1;
-			MQRTree<Item> tree = new MQRTree<>(slack);
+			MQRTree<Item> tree = paperTree(slack);
 			List<Item> pending = items(data, 600, r);
 			List<Item> present = new ArrayList<>();
 			while (!pending.isEmpty()) {
@@ -246,16 +254,17 @@ public class MQRTreeTest {
 	/** Two crossing rectangles have the same MBR as each other's union. */
 	@Test
 	public void testCross() {
-		MQRTree<String> tree = new MQRTree<>(0);
+		MQRTree<String> tree = paperTree(0);
 		tree.insert("horizontal", new Envelope(0, 10, 6, 8));
 		tree.insert("vertical", new Envelope(6, 8, 0, 10));
+		assertTrue(tree.root instanceof Node);
 		assertEquals(2, tree.search(new Envelope(0, 10, 0, 10)).size());
 	}
 
 	/** The example of section 3.5 and Fig. 10 of the paper. */
 	@Test
 	public void testPaperExample() {
-		MQRTree<Integer> tree = new MQRTree<>(0);
+		MQRTree<Integer> tree = paperTree(0);
 		tree.insert(1, new Envelope(85, 200, 180, 360));
 		tree.insert(2, new Envelope(310, 510, 240, 330));
 		tree.insert(3, new Envelope(170, 340, 120, 240));
@@ -269,7 +278,7 @@ public class MQRTreeTest {
 
 		// Objects 5 and 6 share a new node.
 		tree.insert(6, new Envelope(390, 470, 0, 90));
-		Node<Integer> root = (Node<Integer>) tree.root;
+		Node root = (Node) tree.root;
 		assertChildren(root.children[MQRTree.SE], 5, null, null, 6, null);
 	}
 
@@ -303,19 +312,258 @@ public class MQRTreeTest {
 		assertTrue(tree.knnSearch(new Coordinate(0, 0), 3).isEmpty());
 		assertFalse(tree.remove("a", point(0, 0)));
 		assertThrows(IllegalArgumentException.class, () -> new MQRTree<>(0.5));
+		assertThrows(IllegalArgumentException.class, () -> new MQRTree<>(0.1, 0, Split.MBR));
 		assertThrows(IllegalArgumentException.class, () -> tree.insert("a", new Envelope()));
 		assertThrows(IllegalArgumentException.class, () -> tree.insert("a", point(Double.NaN, 0)));
 		tree.insert("a", point(0, 0));
 		assertFalse(tree.remove("a", point(1, 0)));
 		assertFalse(tree.remove("b", point(0, 0)));
 		assertEquals(List.of("a"), tree.knnSearch(new Coordinate(9, 9), 3));
+		assertEquals(List.of("a"), tree.knnSearch(new Coordinate(9, 9), Integer.MAX_VALUE));
+		tree.insert("wide", new Envelope(-5, 5, -5, 5));
+		assertTrue(tree.search(new Envelope()).isEmpty());
+		assertTrue(tree.remove("wide", new Envelope(-5, 5, -5, 5)));
 
 		// A failed batch leaves the tree as it was.
 		assertThrows(IllegalArgumentException.class, () -> tree.insertAll(List.of("b", "c"), s -> s.equals("b") ? point(1, 1) : new Envelope()));
 		assertEquals(List.of("a"), tree.search(new Envelope(-9, 9, -9, 9)));
 	}
 
+	/** For MBR splits the depth would be 20,000, enough to overflow the stack. */
+	@Test
+	public void testNestedRectanglesAreNotDeep() {
+		for (Split split : List.of(Split.CENTROIDS, Split.ADAPTIVE)) {
+			for (int order = 0; order < 3; order++) {
+				List<Item> items = new ArrayList<>();
+				for (int i = 1; i <= 20_000; i++) {
+					items.add(new Item(i, new Envelope(0, i, 0, i)));
+				}
+				if (order == 1) {
+					Collections.reverse(items);
+				} else if (order == 2) {
+					Collections.shuffle(items, new Random(1));
+				}
+				MQRTree<Item> tree = new MQRTree<>(0.1, 16, split);
+				items.forEach(i -> tree.insert(i, i.env));
+				assertTrue(depth(tree.root) < 40, () -> split + ": " + depth(tree.root));
+				assertEquals(1, tree.search(point(20_000, 20_000)).size());
+			}
+		}
+	}
+
+	/** An object far from the others moves the centre a long way, but must not cause the whole tree to be reorganised each time. */
+	@Test
+	public void testOutliersComeAndGoCheaply() {
+		for (Split split : Split.values()) {
+			Random r = new Random(1);
+			MQRTree<Item> tree = new MQRTree<>(0.1, 16, split);
+			tree.insertAll(items(Data.RECTANGLES, 20_000, r), Item::env);
+			Entry root = tree.root;
+			for (int i = 0; i < 900; i++) { // 1800 updates, under a tenth of the size
+				Item outlier = new Item(-1, point(1500 + r.nextInt(1000), 500));
+				tree.insert(outlier, outlier.env);
+				assertTrue(tree.remove(outlier, outlier.env));
+				assertSame(root, tree.root);
+			}
+		}
+	}
+
+	/** But the tree must keep up with a lasting drift. */
+	@Test
+	public void testSortedInsertionKeepsTheTreeInShape() {
+		for (Split split : Split.values()) {
+			MQRTree<Item> tree = new MQRTree<>(0.1, 16, split);
+			for (int i = 0; i < 20_000; i++) {
+				tree.insert(new Item(i, point(i, i)), point(i, i));
+			}
+			assertTrue(depth(tree.root) < 20, () -> split + ": " + depth(tree.root));
+			for (Entry child : ((Node) tree.root).children) {
+				assertTrue(child == null || child.size < 15_000, () -> split + ": lopsided");
+			}
+		}
+	}
+
+	/** A pile of coincident objects is never copied, however large. */
+	@Test
+	public void testNeighbourOfCoincidentObjects() {
+		MQRTree<Integer> tree = new MQRTree<>(0);
+		for (int i = 0; i < 1000; i++) {
+			tree.insert(i, point(1, 1));
+		}
+		Entry pile = tree.root;
+		tree.insert(-1, point(2, 3));
+		assertTrue(Arrays.asList(((Node) tree.root).children).contains(pile));
+		assertTrue(tree.remove(-1, point(2, 3)));
+		assertSame(pile, tree.root);
+		assertEquals(1000, tree.search(point(1, 1)).size());
+	}
+
+	/** Deep trees: centroids over the whole range of a double. */
+	@Test
+	public void testExponentialSpacing() {
+		for (Split split : Split.values()) {
+			MQRTree<Item> tree = new MQRTree<>(0.1, 1, split);
+			List<Item> items = new ArrayList<>();
+			for (int i = -1074; i < 1022; i++) {
+				items.add(new Item(i, point(Math.scalb(1.0, i), Math.scalb(1.0, i))));
+			}
+			items.forEach(i -> tree.insert(i, i.env));
+			assertEquals(items.size(), tree.search(new Envelope(0, Double.MAX_VALUE, 0, Double.MAX_VALUE)).size());
+			assertEquals(List.of(items.get(0)), tree.knnSearch(new Coordinate(0, 0), 1));
+			items.forEach(i -> assertTrue(tree.remove(i, i.env)));
+			assertTrue(tree.isEmpty());
+		}
+	}
+
+	/** The bounds of a double, where sums of coordinates can overflow. */
+	@Test
+	public void testHugeCoordinates() {
+		double huge = Double.MAX_VALUE / 2;
+		for (Split split : Split.values()) {
+			for (double slack : new double[] { 0, 0.1 }) {
+				Random r = new Random(1);
+				MQRTree<Item> tree = new MQRTree<>(slack, 2, split);
+				List<Item> items = new ArrayList<>();
+				for (int i = 0; i < 300; i++) {
+					items.add(new Item(i, new Envelope(huge * (2 * r.nextDouble() - 1), huge * (2 * r.nextDouble() - 1), huge * (2 * r.nextDouble() - 1),
+							huge * (2 * r.nextDouble() - 1))));
+				}
+				items.forEach(i -> tree.insert(i, i.env));
+				for (Item query : items) {
+					assertEquals(items.stream().filter(i -> i.env.intersects(query.env)).collect(Collectors.toSet()), new HashSet<>(tree.search(query.env)));
+				}
+				assertEquals(300, tree.search(new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE)).size());
+				assertEquals(300, tree.search(new Envelope(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY)).size());
+				items.forEach(i -> assertTrue(tree.remove(i, i.env)));
+				assertTrue(tree.isEmpty());
+			}
+		}
+	}
+
+	/** Queries that only just touch or miss objects, in which rounding could mislead a test of centroids. */
+	@Test
+	public void testQueriesBetweenAdjacentDoubles() {
+		for (double at : new double[] { 0, Double.MIN_VALUE, 1, -1, 1 / 3d, 1e300, Double.MIN_NORMAL }) {
+			double[] v = new double[7];
+			v[0] = at;
+			for (int i = 1; i < v.length; i++) {
+				v[i] = Math.nextUp(v[i - 1]);
+			}
+			MQRTree<Item> tree = new MQRTree<>(0.1, 1, Split.ADAPTIVE);
+			List<Item> items = new ArrayList<>();
+			for (int i = 0; i < v.length; i++) {
+				for (int j = i; j < v.length; j++) {
+					items.add(new Item(items.size(), new Envelope(v[i], v[j], v[j], v[i])));
+				}
+			}
+			tree.insertAll(items, Item::env);
+			for (int i = 0; i < v.length; i++) {
+				for (int j = i; j < v.length; j++) {
+					for (Envelope query : List.of(new Envelope(v[i], v[j], v[0], v[6]), new Envelope(v[0], v[6], v[i], v[j]), new Envelope(v[i], v[j], v[i], v[j]))) {
+						assertEquals(items.stream().filter(o -> o.env.intersects(query)).collect(Collectors.toSet()), new HashSet<>(tree.search(query)));
+					}
+				}
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource
+	public void testNearestIterator(Data data) {
+		Random r = new Random(5);
+		List<Item> items = items(data, 1000, r);
+		MQRTree<Item> tree = MQRTree.build(items, Item::env);
+		for (int i = 0; i < 10; i++) {
+			Coordinate p = data.next(r).centre();
+			List<Item> found = new ArrayList<>();
+			tree.nearest(p).forEachRemaining(found::add);
+			assertEquals(new HashSet<>(items), new HashSet<>(found));
+			assertEquals(items.size(), found.size());
+			assertEquals(items.stream().map(o -> distanceSquared(o.env, p)).sorted().toList(), found.stream().map(o -> distanceSquared(o.env, p)).toList());
+			assertEquals(found.stream().map(o -> distanceSquared(o.env, p)).toList(),
+					tree.knnSearch(p, items.size()).stream().map(o -> distanceSquared(o.env, p)).toList());
+		}
+	}
+
+	@Test
+	public void testNearestIteratorContract() {
+		MQRTree<String> tree = new MQRTree<>();
+		Iterator<String> none = tree.nearest(new Coordinate(0, 0));
+		assertFalse(none.hasNext());
+		assertThrows(NoSuchElementException.class, none::next);
+
+		tree.insert("a", point(1, 0));
+		tree.insert(null, point(2, 0));
+		tree.insert("c", point(3, 0));
+		Iterator<String> all = tree.nearest(new Coordinate(0, 0));
+		assertEquals("a", all.next());
+		assertFalse(tree.remove("absent", point(9, 9))); // not a modification
+		tree.insertAll(List.<String>of(), s -> point(0, 0));
+		assertEquals(null, all.next());
+		assertEquals("c", all.next());
+		assertThrows(NoSuchElementException.class, all::next);
+
+		for (Runnable update : List.<Runnable>of(() -> tree.insert("d", point(4, 0)), () -> tree.remove("d", point(4, 0)),
+				() -> tree.insertAll(List.of("d"), s -> point(4, 0)))) {
+			Iterator<String> stale = tree.nearest(new Coordinate(0, 0));
+			stale.next();
+			update.run();
+			assertThrows(ConcurrentModificationException.class, stale::next);
+		}
+	}
+
+	/** Zeros of either sign are the same place. */
+	@Test
+	public void testNegativeZero() {
+		for (int capacity : new int[] { 1, 16 }) {
+			MQRTree<Integer> tree = new MQRTree<>(0, capacity, Split.ADAPTIVE);
+			tree.insert(1, point(0.0, -0.0));
+			tree.insert(2, point(1, 1));
+			tree.insert(3, point(-1, -1));
+			assertEquals(List.of(1), tree.search(point(-0.0, 0.0)));
+			assertTrue(tree.remove(1, point(-0.0, 0.0)));
+			assertEquals(2, tree.size());
+		}
+	}
+
 	/* =============================== Helpers =============================== */
+
+	/** The structure of the paper: no buckets, and nodes split about the centre of their MBR. */
+	private static <T> MQRTree<T> paperTree(double slack) {
+		return new MQRTree<>(slack, 1, Split.MBR);
+	}
+
+	private static List<Item> items(Bucket b) {
+		List<Item> items = new ArrayList<>();
+		for (int i = 0; i < b.size; i++) {
+			items.add(b.item(i));
+		}
+		return items;
+	}
+
+	/** Squared, as the tree uses: the root of a very small or large distance may be ordered differently. */
+	private static double distanceSquared(Envelope e, Coordinate p) {
+		double dx = Math.max(0, Math.max(e.getMinX() - p.x, p.x - e.getMaxX()));
+		double dy = Math.max(0, Math.max(e.getMinY() - p.y, p.y - e.getMaxY()));
+		return dx * dx + dy * dy;
+	}
+
+	private static int depth(Entry e) {
+		int depth = 0;
+		if (e instanceof Node n) {
+			for (Entry child : n.children) {
+				depth = Math.max(depth, depth(child));
+			}
+		}
+		return depth + 1;
+	}
+
+	private static void assertCentroidBounds(List<Item> s, Node n) {
+		assertEquals(s.stream().mapToDouble(i -> cx(i.env)).min().getAsDouble(), n.cMinX);
+		assertEquals(s.stream().mapToDouble(i -> cx(i.env)).max().getAsDouble(), n.cMaxX);
+		assertEquals(s.stream().mapToDouble(i -> cy(i.env)).min().getAsDouble(), n.cMinY);
+		assertEquals(s.stream().mapToDouble(i -> cy(i.env)).max().getAsDouble(), n.cMaxY);
+	}
 
 	/** Checks a tree against the definition of tree(S), evaluated naively. */
 	private static void assertCanonical(List<Item> expected, MQRTree<Item> tree) {
@@ -327,25 +575,22 @@ public class MQRTreeTest {
 		}
 	}
 
-	private static void assertCanonical(List<Item> s, Entry<Item> e) {
+	private static void assertCanonical(List<Item> s, Entry e) {
 		assertNotNull(e);
-		assertEquals(s.size(), e.size());
+		assertEquals(s.size(), e.size);
 		Envelope mbr = new Envelope();
 		s.forEach(i -> mbr.expandToInclude(i.env));
 		assertEquals(mbr, new Envelope(e.minX, e.maxX, e.minY, e.maxY));
 		if (s.size() == 1) {
-			assertEquals(s.get(0), ((Leaf<Item>) e).obj);
+			assertEquals(s, items((Bucket) e));
 			return;
 		}
-		Node<Item> n = (Node<Item>) e;
-		assertEquals(s.stream().mapToDouble(i -> cx(i.env)).min().getAsDouble(), n.cMinX());
-		assertEquals(s.stream().mapToDouble(i -> cx(i.env)).max().getAsDouble(), n.cMaxX());
-		assertEquals(s.stream().mapToDouble(i -> cy(i.env)).min().getAsDouble(), n.cMinY());
-		assertEquals(s.stream().mapToDouble(i -> cy(i.env)).max().getAsDouble(), n.cMaxY());
 		if (s.stream().allMatch(i -> cx(i.env) == cx(s.get(0).env) && cy(i.env) == cy(s.get(0).env))) {
-			assertEquals(new HashSet<>(s), n.bucket.stream().map(l -> l.obj).collect(Collectors.toSet()));
+			assertEquals(new HashSet<>(s), new HashSet<>(items((Bucket) e)));
 			return;
 		}
+		Node n = (Node) e;
+		assertCentroidBounds(s, n);
 		List<List<Item>> parts = new ArrayList<>();
 		for (int q = 0; q < 5; q++) {
 			parts.add(new ArrayList<>());
@@ -362,21 +607,15 @@ public class MQRTreeTest {
 	}
 
 	/** Checks a tree built with slack, and returns its contents. */
-	private static List<Item> assertValid(Entry<Item> e, double slack) {
-		if (e instanceof Leaf<Item> leaf) {
-			return List.of(leaf.obj);
-		}
-		Node<Item> n = (Node<Item>) e;
-		assertFalse(n.isDirty());
+	private static List<Item> assertValid(Entry e, double slack) {
 		List<Item> contents = new ArrayList<>();
-		if (n.bucket != null) {
-			n.bucket.forEach(l -> contents.add(l.obj));
-			assertTrue(contents.size() >= 2);
-			assertTrue(contents.stream().allMatch(i -> cx(i.env) == n.cMinX() && cy(i.env) == n.cMinY()));
+		if (e instanceof Bucket b) {
+			contents.addAll(items(b));
+			assertTrue(contents.stream().allMatch(i -> cx(i.env) == b.cx(0) && cy(i.env) == b.cy(0)));
 		} else {
+			Node n = (Node) e;
 			assertTrue(Arrays.stream(n.children).filter(c -> c != null).count() >= 2);
-			assertTrue(Math.abs(n.cx() - n.pivotX) <= 2 * slack * (n.maxX - n.minX));
-			assertTrue(Math.abs(n.cy() - n.pivotY) <= 2 * slack * (n.maxY - n.minY));
+			assertTrue(n.updates < slack * n.size || Math.abs(n.cx() - n.pivotX) <= 2 * slack * (n.maxX - n.minX) && Math.abs(n.cy() - n.pivotY) <= 2 * slack * (n.maxY - n.minY));
 			for (int q = 0; q < 5; q++) {
 				if (n.children[q] != null) {
 					for (Item i : assertValid(n.children[q], slack)) {
@@ -385,15 +624,12 @@ public class MQRTreeTest {
 					}
 				}
 			}
+			assertCentroidBounds(contents, n);
 		}
-		assertEquals(contents.size(), n.size());
+		assertEquals(contents.size(), e.size);
 		Envelope mbr = new Envelope();
 		contents.forEach(i -> mbr.expandToInclude(i.env));
-		assertEquals(mbr, new Envelope(n.minX, n.maxX, n.minY, n.maxY));
-		assertEquals(contents.stream().mapToDouble(i -> cx(i.env)).min().getAsDouble(), n.cMinX());
-		assertEquals(contents.stream().mapToDouble(i -> cx(i.env)).max().getAsDouble(), n.cMaxX());
-		assertEquals(contents.stream().mapToDouble(i -> cy(i.env)).min().getAsDouble(), n.cMinY());
-		assertEquals(contents.stream().mapToDouble(i -> cy(i.env)).max().getAsDouble(), n.cMaxY());
+		assertEquals(mbr, new Envelope(e.minX, e.maxX, e.minY, e.maxY));
 		return contents;
 	}
 
@@ -422,21 +658,21 @@ public class MQRTreeTest {
 		return e.getMinY() + e.getMaxY();
 	}
 
-	private static void assertChildren(Entry<Integer> e, Integer... expected) {
-		Entry<Integer>[] children = ((Node<Integer>) e).children;
+	private static void assertChildren(Entry e, Integer... expected) {
+		Entry[] children = ((Node) e).children;
 		assertEquals(Arrays.asList(expected),
-				Arrays.stream(children).map(c -> c == null ? null : ((Leaf<Integer>) c).obj).collect(Collectors.toList()));
+				Arrays.stream(children).map(c -> c == null ? null : ((Bucket) c).items[0]).collect(Collectors.toList()));
 	}
 
-	private static void assertNoOverlap(Entry<Item> e) {
-		if (!(e instanceof Node<Item> n) || n.children == null) {
+	private static void assertNoOverlap(Entry e) {
+		if (!(e instanceof Node n)) {
 			return;
 		}
 		for (int i = 0; i < 5; i++) {
 			for (int j = i + 1; j < 5; j++) {
-				Entry<Item> a = n.children[i], b = n.children[j];
+				Entry a = n.children[i], b = n.children[j];
 				if (a != null && b != null) {
-					assertFalse(b.intersects(new Envelope(a.minX, a.maxX, a.minY, a.maxY)));
+					assertFalse(new Envelope(a.minX, a.maxX, a.minY, a.maxY).intersects(new Envelope(b.minX, b.maxX, b.minY, b.maxY)));
 				}
 			}
 			if (n.children[i] != null) {
