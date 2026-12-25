@@ -23,8 +23,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
+import org.locationtech.jts.geom.LineSegment;
 
 import com.github.micycle1.mqrtree.MQRTree.Bucket;
+import com.github.micycle1.mqrtree.MQRTree.DistanceToItem;
 import com.github.micycle1.mqrtree.MQRTree.Entry;
 import com.github.micycle1.mqrtree.MQRTree.Node;
 import com.github.micycle1.mqrtree.MQRTree.Split;
@@ -510,6 +512,119 @@ public class MQRTreeTest {
 			update.run();
 			assertThrows(ConcurrentModificationException.class, stale::next);
 		}
+	}
+
+	@ParameterizedTest
+	@EnumSource
+	public void testDistanceFunctions(Data data) {
+		// Both are to one corner, which is often far from the nearest part of the envelope.
+		DistanceToItem<Item> euclidean = (q, i) -> Math.hypot(q.x - i.env.getMinX(), q.y - i.env.getMinY());
+		DistanceToItem<Item> manhattan = (q, i) -> Math.abs(q.x - i.env.getMinX()) + Math.abs(q.y - i.env.getMinY());
+		Random r = new Random(11);
+		List<Item> items = items(data, 1000, r);
+		MQRTree<Item> tree = MQRTree.build(items, Item::env);
+		for (DistanceToItem<Item> distance : List.of(euclidean, manhattan)) {
+			for (int i = 0; i < 20; i++) {
+				Coordinate p = data.next(r).centre();
+				double[] expected = items.stream().mapToDouble(o -> distance.distance(p, o)).sorted().toArray();
+
+				List<Item> all = new ArrayList<>();
+				tree.nearest(p, distance).forEachRemaining(all::add);
+				assertEquals(items.size(), all.size());
+				assertEquals(new HashSet<>(items), new HashSet<>(all));
+				assertDistances(expected, all, p, distance);
+
+				int k = 1 + r.nextInt(30);
+				List<Item> measured = new ArrayList<>();
+				List<Item> found = tree.knnSearch(p, k, (q, o) -> {
+					measured.add(o);
+					return distance.distance(q, o);
+				});
+				assertEquals(k, found.size());
+				assertDistances(expected, found, p, distance);
+				assertEquals(new HashSet<>(measured).size(), measured.size(), "measured twice");
+				double furthest = expected[k - 1] * (1 + 1e-12);
+				assertTrue(measured.stream().allMatch(o -> Math.sqrt(distanceSquared(o.env, p)) <= furthest), "measured needlessly");
+
+				// Exactly as far as some object, which must be included despite rounding.
+				double max = expected[r.nextInt(expected.length)];
+				measured.clear();
+				List<Item> within = tree.rangeQuery(p, max, (q, o) -> {
+					measured.add(o);
+					return distance.distance(q, o);
+				});
+				assertEquals(items.stream().filter(o -> distance.distance(p, o) <= max).collect(Collectors.toSet()), new HashSet<>(within));
+				assertEquals(new HashSet<>(within).size(), within.size(), "duplicates");
+				assertEquals(new HashSet<>(measured).size(), measured.size(), "measured twice");
+				assertTrue(measured.stream().allMatch(o -> Math.sqrt(distanceSquared(o.env, p)) <= max * (1 + 1e-12)), "measured needlessly");
+			}
+		}
+	}
+
+	/** Allows for rounding, as a function may give slightly less than the distance to the envelope. */
+	private static void assertDistances(double[] expected, List<Item> found, Coordinate p, DistanceToItem<Item> distance) {
+		for (int i = 0; i < found.size(); i++) {
+			assertEquals(expected[i], distance.distance(p, found.get(i)), 1e-12 * expected[i]);
+		}
+	}
+
+	/** The nearest envelope need not hold the nearest object. */
+	@Test
+	public void testDistanceToGeometry() {
+		LineSegment diagonal = new LineSegment(0, 0, 10, 10), small = new LineSegment(12, 1, 13, 1);
+		MQRTree<LineSegment> tree = MQRTree.build(List.of(diagonal, small), s -> new Envelope(s.p0, s.p1));
+		Coordinate p = new Coordinate(9, 1);
+		assertEquals(List.of(diagonal), tree.knnSearch(p, 1));
+		assertEquals(List.of(small), tree.knnSearch(p, 1, (q, s) -> s.distance(q)));
+		assertEquals(List.of(small, diagonal), tree.knnSearch(p, Integer.MAX_VALUE, (q, s) -> s.distance(q)));
+	}
+
+	@Test
+	public void testDistanceFunctionContract() {
+		MQRTree<Double> tree = new MQRTree<>();
+		DistanceToItem<Number> distance = (q, x) -> Math.abs(q.x - x.doubleValue()); // of a supertype
+		Coordinate origin = new Coordinate(0, 0);
+		assertTrue(tree.knnSearch(origin, 3, distance).isEmpty());
+		assertThrows(NoSuchElementException.class, tree.nearest(origin, distance)::next);
+		for (double x = 1; x <= 100; x++) {
+			tree.insert(x, point(x, 0));
+		}
+		assertTrue(tree.knnSearch(origin, 0, distance).isEmpty());
+		assertTrue(tree.knnSearch(origin, -1, distance).isEmpty());
+		assertThrows(NullPointerException.class, () -> tree.nearest(origin, null));
+
+		Coordinate reused = new Coordinate(0, 0);
+		Iterator<Double> nearest = tree.nearest(reused, distance);
+		reused.x = 100;
+		assertEquals(1, nearest.next());
+		assertEquals(2, nearest.next());
+		tree.insert(101.0, point(101, 0));
+		assertThrows(ConcurrentModificationException.class, nearest::next);
+	}
+
+	@Test
+	public void testRangeQueryContract() {
+		MQRTree<Double> tree = new MQRTree<>();
+		DistanceToItem<Number> distance = (q, x) -> Math.abs(q.x - x.doubleValue());
+		Coordinate origin = new Coordinate(0, 0);
+		assertTrue(tree.rangeQuery(origin, 5, distance).isEmpty());
+		assertThrows(NullPointerException.class, () -> tree.rangeQuery(origin, 5, null));
+		for (double x = 0; x < 100; x++) {
+			tree.insert(x, point(x, 0));
+		}
+		assertEquals(new HashSet<>(List.of(0.0, 1.0, 2.0)), new HashSet<>(tree.rangeQuery(origin, 2, distance)));
+		assertEquals(List.of(0.0), tree.rangeQuery(origin, 0, distance));
+		assertTrue(tree.rangeQuery(origin, -1, distance).isEmpty());
+		assertTrue(tree.rangeQuery(origin, Double.NaN, distance).isEmpty());
+		for (double max : new double[] { 1e200, Double.POSITIVE_INFINITY }) { // the square of either is infinite
+			assertEquals(100, tree.rangeQuery(origin, max, distance).size());
+		}
+
+		// The envelope is within the distance, but the segment is not.
+		LineSegment diagonal = new LineSegment(0, 0, 10, 10);
+		MQRTree<LineSegment> segments = MQRTree.build(List.of(diagonal), s -> new Envelope(s.p0, s.p1));
+		assertTrue(segments.rangeQuery(new Coordinate(9, 1), 5, (q, s) -> s.distance(q)).isEmpty());
+		assertEquals(List.of(diagonal), segments.rangeQuery(new Coordinate(9, 1), 6, (q, s) -> s.distance(q)));
 	}
 
 	/** Zeros of either sign are the same place. */

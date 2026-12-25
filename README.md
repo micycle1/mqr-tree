@@ -69,6 +69,21 @@ If you have all the objects up front, use `build`. For a batch, `insertAll` is m
 
 If you know how many neighbours you need, `knnSearch` is usually quickest. Use `nearest` if you do not, such as to find the nearest object that meets some condition; it visits only as much of the tree as it has to.
 
+### Distance functions
+
+By default, neighbours are ranked by the distance to their envelopes. To rank by something else, such as the exact distance to a geometry, give `knnSearch` or `nearest` a function of the query point and an object. `rangeQuery` takes one too, to find everything within a distance:
+
+```java
+MQRTree<LineSegment> segments = MQRTree.build(list, s -> new Envelope(s.p0, s.p1));
+segments.knnSearch(new Coordinate(12, 4), 5, (q, s) -> s.distance(q));
+segments.nearest(new Coordinate(12, 4), (q, s) -> s.distance(q));
+segments.rangeQuery(new Coordinate(12, 4), 2.5, (q, s) -> s.distance(q)); // in no particular order
+```
+
+The distance must never be less than the Euclidean distance to the object's envelope, as objects are ruled out by their envelopes; otherwise objects may be missed. Euclidean and Manhattan distances to anything within the envelope qualify. If yours can be less, scale it up: Chebyshev distance qualifies if multiplied by √2, which does not change the ranking. For `rangeQuery`, scale the maximum distance to match.
+
+The function is called at most once per object in each search, and only for objects whose envelopes are near enough to matter.
+
 ### Tuning: `slack`
 
 `new MQRTree<>()` is right for most uses. The optional `slack` argument sets how far the tree may drift out of shape before it reorganises itself. It trades insertion speed against query speed, and never changes query results.
@@ -120,7 +135,7 @@ Queries also use what the nodes already store:
 
 - **Range search** accepts a whole subtree, untested, if the query contains the box around its objects' centroids. Each object contains its own centroid, so all of them must intersect the query. This is a looser condition than containing their MBR.
 - **`knnSearch`** goes depth-first, starting with the quadrant that the point is in, and keeps the best `k` found so far.
-- **`nearest`** goes best-first instead, so that it can stop and resume after any object.
+- **`nearest`** goes best-first instead, so that it can stop and resume after any object. So does `knnSearch` if given a [distance function](#distance-functions), as that calls the function least.
 
 To get the paper's tree back, use `new MQRTree<>(0, 1, Split.MBR)`: no slack, one object per leaf, and splits about the MBR.
 
@@ -179,7 +194,7 @@ Both trees bulk-built from 100,000 objects, on one machine. Times are in µs, as
 
 - **Updates**: an `STRtree` cannot take more objects once built or queried; an `MQRTree` can at any time. If objects are inserted one at a time rather than with `build`, searches are slower than in the table, though mostly still quicker than an `STRtree`'s. The exception was large searches of the tracks, which took about 35% longer.
 - **Memory**: 55–58 bytes per object, against 41 for an `STRtree`. But an `STRtree` refers to the envelopes it is given, whereas an `MQRTree` copies their coordinates. `Geometry.getEnvelopeInternal()` returns a new envelope each time, so when indexing geometries the `STRtree` keeps those alive too, at about 48 bytes each (an estimate).
-- **Nearest neighbours**: an `STRtree` can rank by any distance, such as the exact distance between geometries, through `ItemDistance`. An `MQRTree` ranks by envelope only. Some of the difference in speed is the cost of that generality.
+- **Nearest neighbours**: an `STRtree` can rank by any distance, such as the exact distance between geometries, through `ItemDistance`. An `MQRTree` can too, through a [distance function](#distance-functions), but these times are for its search by envelope. Some of the difference in speed is the cost of that generality.
 
 ---
 

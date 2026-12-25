@@ -640,7 +640,105 @@ public class MQRTree<T> {
 	 * {@link ConcurrentModificationException} from then on.
 	 */
 	public Iterator<T> nearest(Coordinate query) {
-		return new NearestIterator(query);
+		return new NearestIterator(query, null);
+	}
+
+	/**
+	 * Returns the k objects nearest to the query point according to a distance
+	 * function, nearest first (or every object, if there are fewer than k). Ties are
+	 * broken arbitrarily.
+	 *
+	 * @param distance must never be less than the distance to the object's envelope;
+	 *                 see {@link DistanceToItem}
+	 */
+	public List<T> knnSearch(Coordinate query, int k, DistanceToItem<? super T> distance) {
+		// Best-first, unlike the search by envelope, as that calls the function least.
+		Iterator<T> nearest = nearest(query, distance);
+		List<T> results = new ArrayList<>(Math.max(0, Math.min(k, size())));
+		while (results.size() < k && nearest.hasNext()) {
+			results.add(nearest.next());
+		}
+		return results;
+	}
+
+	/**
+	 * Iterates over all objects by their distance from the query point according to a
+	 * distance function, nearest first. The function is called at most once for each
+	 * object, and only for those whose envelopes are near enough that they might be
+	 * next. Otherwise this is as {@link #nearest(Coordinate)}.
+	 *
+	 * @param distance must never be less than the distance to the object's envelope;
+	 *                 see {@link DistanceToItem}
+	 */
+	public Iterator<T> nearest(Coordinate query, DistanceToItem<? super T> distance) {
+		return new NearestIterator(query, Objects.requireNonNull(distance));
+	}
+
+	/**
+	 * Returns the objects within a distance (inclusive) of the query point, according
+	 * to a distance function, in no particular order. There are none if the distance
+	 * is negative or NaN. The function is called at most once for each object, and
+	 * only for those whose envelopes are within the distance.
+	 *
+	 * @param distance must never be less than the distance to the object's envelope;
+	 *                 see {@link DistanceToItem}
+	 */
+	public List<T> rangeQuery(Coordinate query, double maxDistance, DistanceToItem<? super T> distance) {
+		Objects.requireNonNull(distance);
+		List<T> results = new ArrayList<>();
+		if (root != null && maxDistance >= 0) {
+			// Slightly generous, lest rounding rule out an object at exactly maxDistance.
+			double limit = maxDistance * maxDistance * (1 + 1e-14);
+			rangeQuery(root, query, maxDistance, limit, distance, results);
+		}
+		return results;
+	}
+
+	/** @param limit the squared distance beyond which envelopes are ruled out */
+	private static <T> void rangeQuery(Entry e, Coordinate p, double maxDistance, double limit, DistanceToItem<? super T> distance, List<T> results) {
+		if (distanceSquared(e.minX, e.minY, e.maxX, e.maxY, p.x, p.y) > limit) {
+			return;
+		}
+		if (e instanceof Bucket b) {
+			double[] c = b.coords;
+			for (int i = 0, j = 0; i < b.size; i++, j += 4) {
+				if (distanceSquared(c[j], c[j + 1], c[j + 2], c[j + 3], p.x, p.y) <= limit) {
+					T item = b.item(i);
+					if (distance.distance(p, item) <= maxDistance) {
+						results.add(item);
+					}
+				}
+			}
+			return;
+		}
+		for (Entry child : ((Node) e).children) {
+			if (child != null) {
+				rangeQuery(child, p, maxDistance, limit, distance, results);
+			}
+		}
+	}
+
+	/**
+	 * Computes the distance between a query point and an object in the tree, such as
+	 * the exact distance to a geometry rather than to its envelope:
+	 *
+	 * <pre>
+	 * MQRTree&lt;LineSegment&gt; tree = ...
+	 * tree.knnSearch(query, 5, (q, segment) -&gt; segment.distance(q));
+	 * </pre>
+	 *
+	 * @param <T> the type of object
+	 */
+	@FunctionalInterface
+	public interface DistanceToItem<T> {
+		/**
+		 * Returns the distance (not squared) from q to the item. It must not be negative
+		 * or NaN, nor less than the Euclidean distance from q to the envelope that the
+		 * item was inserted with, as objects are ruled out by their envelopes. If it is
+		 * less, nearer objects may be missed. Any distance to something within the
+		 * envelope qualifies if it is Euclidean, or greater, such as Manhattan.
+		 */
+		double distance(Coordinate q, T item);
 	}
 
 	private static double distanceSquared(double minX, double minY, double maxX, double maxY, double x, double y) {
@@ -710,12 +808,21 @@ public class MQRTree<T> {
 	private final class NearestIterator implements Iterator<T> {
 		private final double x, y;
 		private final int expectedModCount = modCount;
-		/** Entries and objects. As no entry is empty, objects remain for as long as this holds anything. */
+		/** Entries and objects, by envelope. As no entry is empty, objects remain for as long as this holds anything. */
 		private final Heap queue = new Heap(64);
+		/** The point to give to the distance function: a copy, as the caller may reuse theirs. */
+		private final Coordinate query;
+		/** Null to go by envelope alone. */
+		private final DistanceToItem<? super T> distance;
+		/** Objects taken from the queue, by the distance function. Unused if there is none. */
+		private final Heap measured;
 
-		NearestIterator(Coordinate p) {
+		NearestIterator(Coordinate p, DistanceToItem<? super T> distance) {
 			x = p.x;
 			y = p.y;
+			this.distance = distance;
+			query = distance == null ? null : p.copy();
+			measured = distance == null ? null : new Heap(16);
 			if (root != null) {
 				queue.add(0, root);
 			}
@@ -723,7 +830,7 @@ public class MQRTree<T> {
 
 		@Override
 		public boolean hasNext() {
-			return queue.size > 0;
+			return queue.size > 0 || measured != null && measured.size > 0;
 		}
 
 		@Override
@@ -732,25 +839,49 @@ public class MQRTree<T> {
 			if (modCount != expectedModCount) {
 				throw new ConcurrentModificationException();
 			}
-			if (queue.size == 0) {
+			if (!hasNext()) {
 				throw new NoSuchElementException();
 			}
+			if (distance == null) {
+				return pollQueue();
+			}
+			// Measure objects until none left in the queue can be nearer than the nearest of them.
+			while (queue.size > 0 && (measured.size == 0 || queue.keys[0] < measured.keys[0])) {
+				if (queue.values[0] instanceof Entry) {
+					open((Entry) queue.poll());
+				} else {
+					T item = (T) queue.poll();
+					double d = distance.distance(query, item);
+					measured.add(d * d, item);
+				}
+			}
+			return (T) measured.poll();
+		}
+
+		/** Returns the object with the nearest envelope. */
+		@SuppressWarnings("unchecked")
+		private T pollQueue() {
 			Object nearest;
 			while ((nearest = queue.poll()) instanceof Entry) {
-				if (nearest instanceof Bucket b) {
-					double[] c = b.coords;
-					for (int i = 0, j = 0; i < b.size; i++, j += 4) {
-						queue.add(distanceSquared(c[j], c[j + 1], c[j + 2], c[j + 3], x, y), b.items[i]);
-					}
-				} else {
-					for (Entry child : ((Node) nearest).children) {
-						if (child != null) {
-							queue.add(distanceSquared(child.minX, child.minY, child.maxX, child.maxY, x, y), child);
-						}
+				open((Entry) nearest);
+			}
+			return (T) nearest; // everything still queued is at least this far away
+		}
+
+		/** Queues what an entry holds. */
+		private void open(Entry e) {
+			if (e instanceof Bucket b) {
+				double[] c = b.coords;
+				for (int i = 0, j = 0; i < b.size; i++, j += 4) {
+					queue.add(distanceSquared(c[j], c[j + 1], c[j + 2], c[j + 3], x, y), b.items[i]);
+				}
+			} else {
+				for (Entry child : ((Node) e).children) {
+					if (child != null) {
+						queue.add(distanceSquared(child.minX, child.minY, child.maxX, child.maxY, x, y), child);
 					}
 				}
 			}
-			return (T) nearest; // everything still queued is at least this far away
 		}
 	}
 
